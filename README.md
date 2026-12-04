@@ -53,6 +53,8 @@ If PhpStorm shows `Cannot update plugin. Choose where it was installed from to r
 
 ## Configure PhpStorm Hub
 
+![Orchestrator Hub settings panel in PhpStorm](docs/images/orchestrator-hub-settings.jpg)
+
 1. Open **Settings**, then **Tools**, then **Orchestrator Hub**.
 2. Select an installed ACP agent under **Default Executor**.
 3. Click **Refresh Models** to probe live ACP `configOptions`.
