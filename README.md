@@ -14,7 +14,25 @@ Verify that your environment meets these requirements before you build or instal
 - At least one externally authenticated ACP agent installed in PhpStorm, such as Google Antigravity or pi ACP. You can also configure a custom ACP command in plugin settings.
 - A Java 25 runtime, such as PhpStorm's bundled JetBrains Runtime, to build from source.
 
-## Build and install the plugin
+## Install from the custom plugin repository
+
+Add this repository's `updatePlugins.xml` feed in PhpStorm to install prebuilt releases and receive in-IDE updates.
+
+1. Open **Settings**, then **Plugins** in PhpStorm.
+2. Click the gear icon and select **Manage Plugin Repositories**.
+3. Click the **+** button and add this URL:
+
+	```text
+	https://raw.githubusercontent.com/zaherg/phpstorm-hub/main/updatePlugins.xml
+	```
+
+4. Click **OK** to save the repository list.
+5. Open the **Marketplace** tab, search for `Hub (Orchestrator & Executors)`, and click **Install**.
+6. Restart PhpStorm when prompted.
+
+If PhpStorm shows `Cannot update plugin. Choose where it was installed from to receive updates.` after a disk install, add the repository URL above. Next, click the warning link on the plugin and select the custom repository. You can also run **Initialize Missing Plugin Update Sources** from **Find Action**.
+
+## Build and install from source
 
 1. Set `JAVA_HOME` to a Java 25 runtime and run the Gradle test and build tasks.
 
