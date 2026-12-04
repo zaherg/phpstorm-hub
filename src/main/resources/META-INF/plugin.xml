@@ -18,7 +18,7 @@
 
         <h3>Quick Start</h3>
         <ul>
-            <li>Open <b>Settings | Tools | Hub</b>, select a default ACP executor agent, click <b>Refresh Models</b>, and pick your executor model, mode, and thought level.</li>
+            <li>Open <b>Settings | Tools | Orchestrator Hub</b>, select a default ACP executor agent, click <b>Refresh Models</b>, and pick your executor model, mode, and thought level.</li>
             <li>Click <b>Install $phub Skill (Project)</b> or <b>Install $phub Skill (Global)</b> to install the bundled orchestrator skill (triggers on <code>$phub</code>, or <code>$orch</code> when Hub MCP tools are available).</li>
             <li>Ensure <b>Pass IntelliJ MCP server</b> is enabled under <b>Settings | Tools | AI Assistant | Agents</b>.</li>
             <li>Start a session in PhpStorm's native AI Chat with <code>$phub &lt;goal&gt;</code> and supervise executors from the <b>Hub Executors</b> tool window.</li>
@@ -66,7 +66,7 @@
         <projectConfigurable
                 id="dev.zaher.hub.settings"
                 parentId="tools"
-                displayName="Hub"
+                displayName="Orchestrator Hub"
                 instance="dev.zaher.hub.settings.HubConfigurable"/>
 
         <directoryIndexExcludePolicy

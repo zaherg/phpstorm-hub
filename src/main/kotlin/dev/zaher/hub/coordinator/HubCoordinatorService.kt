@@ -195,10 +195,10 @@ class HubCoordinatorService(
         val effectiveAgentId = agentOverride?.trim()?.takeIf { it.isNotEmpty() } ?: rawProfile.agentId
         val agent = agentResolver(effectiveAgentId)
             ?: throw IllegalStateException(
-                "No runnable installed ACP agent found for '${effectiveAgentId.ifBlank { "default" }}'. Configure one under Settings | Tools | Hub.",
+                "No runnable installed ACP agent found for '${effectiveAgentId.ifBlank { "default" }}'. Configure one under Settings | Tools | Orchestrator Hub.",
             )
         require(agent.authMode.canSpawnDirectly) {
-            "${agent.displayName} uses JetBrains AI auth and cannot be spawned directly. Pick an externally authenticated agent in Settings | Tools | Hub."
+            "${agent.displayName} uses JetBrains AI auth and cannot be spawned directly. Pick an externally authenticated agent in Settings | Tools | Orchestrator Hub."
         }
 
         val effectiveProfile = rawProfile.copy(
@@ -321,7 +321,7 @@ class HubCoordinatorService(
         val agent = agentResolver(existingSnapshot.agentId)
             ?: throw IllegalStateException("Agent '${existingSnapshot.agentId}' is no longer installed.")
         require(agent.authMode.canSpawnDirectly) {
-            "${agent.displayName} uses JetBrains AI auth and cannot be spawned directly. Pick an externally authenticated agent in Settings | Tools | Hub."
+            "${agent.displayName} uses JetBrains AI auth and cannot be spawned directly. Pick an externally authenticated agent in Settings | Tools | Orchestrator Hub."
         }
         val effectiveProfile = rawProfile.copy(
             agentId = agent.id,

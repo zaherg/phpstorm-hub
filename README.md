@@ -35,7 +35,7 @@ Verify that your environment meets these requirements before you build or instal
 
 ## Configure PhpStorm Hub
 
-1. Open **Settings**, then **Tools**, then **Hub**.
+1. Open **Settings**, then **Tools**, then **Orchestrator Hub**.
 2. Select an installed ACP agent under **Default Executor**.
 3. Click **Refresh Models** to probe live ACP `configOptions`.
 4. Select your default executor model, mode, and thought level.
@@ -49,7 +49,7 @@ Verify that your environment meets these requirements before you build or instal
 
 Install the bundled `$phub` skill to give the orchestrator agent a fixed delegation and review protocol.
 
-1. Open **Settings**, then **Tools**, then **Hub**.
+1. Open **Settings**, then **Tools**, then **Orchestrator Hub**.
 2. To install the skill for the current project, click **Install $phub Skill (Project)**. To install it for all projects, click **Install $phub Skill (Global)**. Project installs write `.agents/skills/phpstorm-hub/SKILL.md`. Global installs write `~/.agents/skills/phpstorm-hub/SKILL.md`, plus `~/.gemini/config/skills/phpstorm-hub/SKILL.md` when `~/.gemini/config` exists.
 3. Open one chat in PhpStorm's native AI Chat and select your orchestrator agent and model.
 4. Send `$phub <goal>` to start orchestration. The skill uses `$phub` so it does not collide with Zed Hub's `$orch` skill. It also triggers on `$orch` when `hub_status` and `hub_dispatch_task` are available.

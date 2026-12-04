@@ -32,7 +32,7 @@ import javax.swing.JComponent
 import javax.swing.JLabel
 import javax.swing.JList
 
-class HubConfigurable(private val project: Project) : BoundConfigurable("Hub") {
+class HubConfigurable(private val project: Project) : BoundConfigurable("Orchestrator Hub") {
     private val projectSettings = HubProjectSettings.getInstance(project)
     private val appSettings = HubAppSettings.getInstance()
     private val discovery = service<AcpDiscoveryService>()
