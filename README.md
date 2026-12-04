@@ -28,10 +28,10 @@ Verify that your environment meets these requirements before you build or instal
 	JAVA_HOME="/path/to/PhpStorm.app/Contents/jbr/Contents/Home" ./gradlew -PlocalPhpStormPath="/path/to/PhpStorm.app" test buildPlugin
 	```
 
-2. Locate the installable archive at `build/distributions/phpstorm-hub-0.1.2.zip`.
+2. Locate the installable archive at `build/distributions/phpstorm-hub-0.1.3.zip`.
 3. Open **Settings**, then **Plugins** in PhpStorm.
 4. Click the gear icon and select **Install Plugin from Disk**.
-5. Select `build/distributions/phpstorm-hub-0.1.2.zip` and restart PhpStorm when prompted.
+5. Select `build/distributions/phpstorm-hub-0.1.3.zip` and restart PhpStorm when prompted.
 
 ## Configure PhpStorm Hub
 

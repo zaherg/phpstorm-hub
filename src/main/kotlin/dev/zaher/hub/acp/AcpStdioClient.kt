@@ -97,7 +97,7 @@ class AcpStdioClient(
             put("protocolVersion", 1)
             put("clientInfo", buildJsonObject {
                 put("name", "phpstorm-hub")
-                put("version", "0.1.2")
+                put("version", "0.1.3")
             })
             put("clientCapabilities", buildJsonObject {})
         }
