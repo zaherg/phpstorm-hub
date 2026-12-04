@@ -576,6 +576,110 @@ class HubCoordinatorServiceTest {
         }
     }
 
+    @Test
+    fun `blocks orphan discovery and git operations when project is not trusted`(@TempDir tmp: Path) {
+        val repo = initSimpleRepo(tmp.resolve("untrusted-repo"))
+        val orphanDir = repo.resolve(HubWorktreeManager.WORKTREES_DIR_NAME).resolve("t-orphan1")
+        Files.createDirectories(orphanDir)
+        Files.writeString(
+            orphanDir.resolve(HubWorktreeManager.MARKER_FILE_NAME),
+            """{"taskId":"t-orphan1","branchName":"hub/t-orphan1","createdAtMs":1}""",
+        )
+
+        val script = writeSlowMockScript(tmp.resolve("untrusted-mock.sh"))
+        val fakeAgent = createFakeAgent("acp.registry.untrusted", "Untrusted Mock", script)
+        val coordinator = HubCoordinatorService(
+            project = null,
+            repoRootProvider = { repo },
+            configProvider = {
+                Triple(
+                    ExecutorProfile(agentId = fakeAgent.id, modelId = null, modeId = null, thoughtLevel = null, maxParallelExecutors = 1),
+                    WorktreeBootstrapConfig(enabled = true, pathsToClone = emptyList()),
+                    ApprovalPolicy.AUTO_APPROVE_WORKTREE_EDITS,
+                )
+            },
+            agentResolver = { fakeAgent },
+            worktreeManager = HubWorktreeManager(notifyVfs = false),
+            projectTrustChecker = { false },
+        )
+
+        try {
+            assertTrue(coordinator.findOrphanedWorktrees().isEmpty())
+            assertFalse(coordinator.hasUnmergedCommits("t-orphan1"))
+            assertThrows(SecurityException::class.java) {
+                coordinator.cleanAllOrphanWorktrees()
+            }
+            assertThrows(SecurityException::class.java) {
+                coordinator.mergeTaskBranch("t-orphan1")
+            }
+            assertThrows(SecurityException::class.java) {
+                coordinator.cleanWorktree("t-orphan1")
+            }
+            assertTrue(Files.isDirectory(orphanDir))
+        } finally {
+            coordinator.dispose()
+        }
+    }
+
+    @Test
+    fun `resolvePermission ignores mismatched requestId so stale clicks cannot approve queued requests`(@TempDir tmp: Path) {
+        val repo = initSimpleRepo(tmp.resolve("perm-race-repo"))
+        val script = writeSlowMockScript(tmp.resolve("perm-race.sh"))
+        val fakeAgent = createFakeAgent("acp.registry.perm", "Perm Mock", script)
+        val coordinator = HubCoordinatorService(
+            project = null,
+            repoRootProvider = { repo },
+            configProvider = {
+                Triple(
+                    ExecutorProfile(agentId = fakeAgent.id, modelId = null, modeId = null, thoughtLevel = null, maxParallelExecutors = 1),
+                    WorktreeBootstrapConfig(enabled = false, pathsToClone = emptyList()),
+                    ApprovalPolicy.PROMPT_ALL,
+                )
+            },
+            agentResolver = { fakeAgent },
+            worktreeManager = HubWorktreeManager(notifyVfs = false),
+        )
+
+        try {
+            val task = coordinator.dispatchTask("Perm race", "Test permission queue")
+            assertTrue(waitUntil(5000) { coordinator.getTask(task.taskId)?.state == TaskState.RUNNING })
+
+            val perm1 = PendingPermission(
+                requestId = "req-1",
+                taskId = task.taskId,
+                title = "First command",
+                kind = "execute",
+                options = listOf(PermissionOption("allow", "Allow", "allow_once")),
+            )
+            val perm2 = PendingPermission(
+                requestId = "req-2",
+                taskId = task.taskId,
+                title = "Second dangerous command",
+                kind = "execute",
+                options = listOf(PermissionOption("allow", "Allow", "allow_once")),
+            )
+            val f1 = CompletableFuture.supplyAsync { coordinator.awaitUserPermission(task.taskId, perm1) }
+            assertTrue(waitUntil(3000) { coordinator.getTask(task.taskId)?.pendingPermission?.requestId == "req-1" })
+            val f2 = CompletableFuture.supplyAsync { coordinator.awaitUserPermission(task.taskId, perm2) }
+            Thread.sleep(100)
+
+            // Resolve req-1 once, then simulate a stale double-click still referencing req-1
+            coordinator.resolvePermission(task.taskId, "allow", expectedRequestId = "req-1")
+            assertEquals("allow", f1.get(3, TimeUnit.SECONDS))
+            assertTrue(waitUntil(3000) { coordinator.getTask(task.taskId)?.pendingPermission?.requestId == "req-2" })
+
+            coordinator.resolvePermission(task.taskId, "allow", expectedRequestId = "req-1")
+            assertFalse(f2.isDone)
+            assertEquals("req-2", coordinator.getTask(task.taskId)?.pendingPermission?.requestId)
+
+            // Resolving with the matching req-2 succeeds
+            coordinator.resolvePermission(task.taskId, null, expectedRequestId = "req-2")
+            assertNull(f2.get(3, TimeUnit.SECONDS))
+        } finally {
+            coordinator.dispose()
+        }
+    }
+
     private fun initSimpleRepo(repo: Path): Path {
         Files.createDirectories(repo)
         runGit(repo, "init", "-b", "main")

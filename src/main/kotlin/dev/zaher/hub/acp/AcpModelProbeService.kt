@@ -10,24 +10,27 @@ import java.util.concurrent.ConcurrentHashMap
 @Service(Service.Level.APP)
 class AcpModelProbeService {
     private data class TimedResult(val result: AgentProbeResult, val timestampMs: Long)
-    private data class OptionCacheKey(val agentId: String, val configId: String, val value: String)
+    private data class ProbeKey(val agentId: String, val commandLine: List<String>, val cwd: String)
+    private data class OptionCacheKey(val probeKey: ProbeKey, val configId: String, val value: String)
 
-    private val cache = ConcurrentHashMap<String, TimedResult>()
+    private val cache = ConcurrentHashMap<ProbeKey, TimedResult>()
     private val optionCache = ConcurrentHashMap<OptionCacheKey, TimedResult>()
-    // Single-flight gate per agentId so rapid UI clicks or dropdown changes never spawn parallel probe storms
-    private val inFlight = ConcurrentHashMap<String, CompletableFuture<AgentProbeResult>>()
+    // Single-flight gate per (agent, commandLine, cwd) so rapid UI clicks never spawn parallel probe storms
+    private val inFlight = ConcurrentHashMap<ProbeKey, CompletableFuture<AgentProbeResult>>()
 
-    fun getCached(agentId: String): AgentProbeResult? = cache[agentId]?.result
+    fun getCached(agent: DiscoveredAgent, cwd: Path): AgentProbeResult? =
+        cache[probeKey(agent, cwd)]?.result
 
     fun probe(agent: DiscoveredAgent, cwd: Path, forceRefresh: Boolean = false): AgentProbeResult {
+        val key = probeKey(agent, cwd)
         val now = System.currentTimeMillis()
-        val cached = cache[agent.id]
+        val cached = cache[key]
         if (cached != null) {
             if (!forceRefresh) return cached.result
             if (now - cached.timestampMs < REFRESH_COOLDOWN_MS) return cached.result
         }
 
-        return runSingleFlight(agent.id) {
+        return runSingleFlight(key) {
             AcpStdioClient.spawn(agent.launchSpec, cwd).use { client ->
                 val init = client.initialize()
                 val session = client.newSession(cwd)
@@ -37,7 +40,7 @@ class AcpModelProbeService {
                     legacyModels = session.legacyModels,
                     supportsMcpServers = init.supportsMcpServers,
                 )
-                cache[agent.id] = TimedResult(result, System.currentTimeMillis())
+                cache[key] = TimedResult(result, System.currentTimeMillis())
                 result
             }
         }
@@ -49,10 +52,11 @@ class AcpModelProbeService {
         configId: String,
         value: String,
     ): AgentProbeResult {
-        val optKey = OptionCacheKey(agent.id, configId, value)
+        val key = probeKey(agent, cwd)
+        val optKey = OptionCacheKey(key, configId, value)
         optionCache[optKey]?.let { return it.result }
 
-        return runSingleFlight(agent.id) {
+        return runSingleFlight(key) {
             optionCache[optKey]?.let { return@runSingleFlight it.result }
             AcpStdioClient.spawn(agent.launchSpec, cwd).use { client ->
                 val init = client.initialize()
@@ -69,15 +73,22 @@ class AcpModelProbeService {
                 )
                 val ts = System.currentTimeMillis()
                 optionCache[optKey] = TimedResult(result, ts)
-                cache[agent.id] = TimedResult(result, ts)
+                cache[key] = TimedResult(result, ts)
                 result
             }
         }
     }
 
-    private fun runSingleFlight(agentId: String, work: () -> AgentProbeResult): AgentProbeResult {
+    private fun probeKey(agent: DiscoveredAgent, cwd: Path): ProbeKey =
+        ProbeKey(
+            agentId = agent.id,
+            commandLine = agent.launchSpec.commandLine(),
+            cwd = cwd.toAbsolutePath().normalize().toString(),
+        )
+
+    private fun runSingleFlight(key: ProbeKey, work: () -> AgentProbeResult): AgentProbeResult {
         val newFuture = CompletableFuture<AgentProbeResult>()
-        val existing = inFlight.putIfAbsent(agentId, newFuture)
+        val existing = inFlight.putIfAbsent(key, newFuture)
         if (existing != null) {
             return existing.join()
         }
@@ -89,7 +100,7 @@ class AcpModelProbeService {
             newFuture.completeExceptionally(e)
             throw e
         } finally {
-            inFlight.remove(agentId, newFuture)
+            inFlight.remove(key, newFuture)
         }
     }
 

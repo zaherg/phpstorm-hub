@@ -34,6 +34,15 @@
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.1.4</h3>
+        <ul>
+            <li>Enforced PhpStorm Trusted Projects checks across all Hub git, diff, orphan cleanup, and project skill install actions, and disabled repo git hooks and fsmonitor on read-only and cleanup git calls.</li>
+            <li>Moved per-project Hub overrides out of <code>.idea/workspace.xml</code> into PhpStorm's private IDE configuration (<code>phpstormHubProjects.xml</code>).</li>
+            <li>Blocked symlink traversal and external file overwrites in worktree marker creation, worktree bootstrapping, and skill installation.</li>
+            <li>Hardened worktree auto-approval against sensitive config and <code>.env</code> paths, worktree-root mutations, and unrecognized path fields, and locked MCP dispatch to the executor and model configured in Settings.</li>
+            <li>Improved the permission approval bar to display action kind, target paths, command input, and option type, prevented double-click/queue races with request ID verification, pinned merge commits, bounded ACP threads and buffers, and isolated probe caches per project.</li>
+        </ul>
+
         <h3>0.1.3</h3>
         <ul>
             <li>Renamed the <b>Settings | Tools | Hub</b> entry to <b>Settings | Tools | Orchestrator Hub</b>.</li>

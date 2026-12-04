@@ -62,9 +62,18 @@ class HubConfigurable(private val project: Project) : BoundConfigurable("Orchest
     private var customAgentArgsField: JBTextField? = null
 
     private val agentCombo = ComboBox<AgentOption>()
-    private val modelCombo = ComboBox<String>().apply { isEditable = true }
-    private val modeCombo = ComboBox<String>().apply { isEditable = true }
-    private val thoughtCombo = ComboBox<String>().apply { isEditable = true }
+    private val modelCombo = ComboBox<String>().apply {
+        isEditable = true
+        renderer = plainTextRenderer()
+    }
+    private val modeCombo = ComboBox<String>().apply {
+        isEditable = true
+        renderer = plainTextRenderer()
+    }
+    private val thoughtCombo = ComboBox<String>().apply {
+        isEditable = true
+        renderer = plainTextRenderer()
+    }
     private val discoverySummaryLabel = JLabel("Scanning installed ACP agents...").apply {
         putClientProperty("html.disable", true)
     }
@@ -119,7 +128,7 @@ class HubConfigurable(private val project: Project) : BoundConfigurable("Orchest
             if (suppressComboEvents) return@addActionListener
             val selectedAgent = (agentCombo.selectedItem as? AgentOption)?.takeIf { it.runnable } ?: return@addActionListener
             val agent = discoveredAgents.firstOrNull { it.id == selectedAgent.id } ?: return@addActionListener
-            val probe = probeService.getCached(agent.id) ?: return@addActionListener
+            val probe = probeService.getCached(agent, probeCwd()) ?: return@addActionListener
             val modelOpt = probe.modelOption() ?: return@addActionListener
             val newModel = comboText(modelCombo).ifBlank { modelCombo.selectedItem?.toString()?.trim().orEmpty() }
             if (newModel.isBlank() || newModel == probe.modelOption()?.currentValue) return@addActionListener
@@ -212,7 +221,7 @@ class HubConfigurable(private val project: Project) : BoundConfigurable("Orchest
                             workingConfig.executorModelId = comboText(modelCombo)
                         }
                         .onReset {
-                            val choices = probeService.getCached(workingConfig.executorAgentId)
+                            val choices = cachedProbeFor(workingConfig.executorAgentId)
                                 ?.availableModels()?.map { it.value }.orEmpty()
                             resetEditableCombo(modelCombo, choices, workingConfig.executorModelId)
                         }
@@ -230,7 +239,7 @@ class HubConfigurable(private val project: Project) : BoundConfigurable("Orchest
                             workingConfig.executorModeId = comboText(modeCombo)
                         }
                         .onReset {
-                            val choices = probeService.getCached(workingConfig.executorAgentId)
+                            val choices = cachedProbeFor(workingConfig.executorAgentId)
                                 ?.modeOption()?.choices?.map { it.value }.orEmpty()
                             resetEditableCombo(modeCombo, choices, workingConfig.executorModeId)
                         }
@@ -245,7 +254,7 @@ class HubConfigurable(private val project: Project) : BoundConfigurable("Orchest
                             workingConfig.executorThoughtLevel = comboText(thoughtCombo)
                         }
                         .onReset {
-                            val choices = probeService.getCached(workingConfig.executorAgentId)
+                            val choices = cachedProbeFor(workingConfig.executorAgentId)
                                 ?.thoughtLevelOption()?.choices?.map { it.value }.orEmpty()
                             resetEditableCombo(thoughtCombo, choices, workingConfig.executorThoughtLevel)
                         }
@@ -341,10 +350,10 @@ class HubConfigurable(private val project: Project) : BoundConfigurable("Orchest
             workingConfig.customAgentArgs,
         )
 
-        projectSettings.state.useProjectOverrides = workingUseOverrides
         if (workingUseOverrides) {
-            projectSettings.state.config = workingConfig.copy()
+            projectSettings.saveProjectOverrides(useProjectOverrides = true, config = workingConfig.copy())
         } else {
+            projectSettings.setUseProjectOverrides(false)
             appSettings.loadState(workingConfig.copy())
         }
         captureLoadedComboBaseline(workingConfig)
@@ -470,7 +479,7 @@ class HubConfigurable(private val project: Project) : BoundConfigurable("Orchest
 
     private fun applyDefaultsAndCachedProbe(agentId: String, resetToAgentDefaults: Boolean) {
         val agent = discoveredAgents.firstOrNull { it.id == agentId } ?: return
-        val cached = probeService.getCached(agentId)
+        val cached = probeService.getCached(agent, probeCwd())
         if (cached != null) {
             populateFromProbe(agent, cached, resetToAgentDefaults = resetToAgentDefaults)
             probeStatusLabel.text = "Loaded cached ACP options for ${agent.displayName}."
@@ -578,6 +587,10 @@ class HubConfigurable(private val project: Project) : BoundConfigurable("Orchest
 
     private fun installSkill(global: Boolean) {
         val projectRoot = if (!global) {
+            if (!TrustedProjects.isProjectTrusted(project)) {
+                skillStatusLabel.text = "Cannot install project skill in an untrusted project. Trust this project first."
+                return
+            }
             val base = project.basePath
             if (base.isNullOrBlank()) {
                 skillStatusLabel.text = "Cannot install project skill: project has no base path."
@@ -606,6 +619,32 @@ class HubConfigurable(private val project: Project) : BoundConfigurable("Orchest
                     skillStatusLabel.text = "Skill install failed: ${err.message ?: err.javaClass.simpleName}"
                 }
             }, ModalityState.any())
+        }
+    }
+
+    private fun probeCwd(): Path =
+        project.basePath?.let { Path.of(it) } ?: Path.of(System.getProperty("user.home"))
+
+    private fun cachedProbeFor(agentId: String): AgentProbeResult? {
+        val agent = discoveredAgents.firstOrNull { it.id == agentId } ?: return null
+        return probeService.getCached(agent, probeCwd())
+    }
+
+    private fun plainTextRenderer(): DefaultListCellRenderer = object : DefaultListCellRenderer() {
+        init {
+            putClientProperty("html.disable", true)
+        }
+
+        override fun getListCellRendererComponent(
+            list: JList<*>?,
+            value: Any?,
+            index: Int,
+            isSelected: Boolean,
+            cellHasFocus: Boolean,
+        ): Component {
+            val c = super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus)
+            (c as? JComponent)?.putClientProperty("html.disable", true)
+            return c
         }
     }
 

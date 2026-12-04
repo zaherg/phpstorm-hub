@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -106,5 +107,47 @@ class HubSkillInstallerTest {
         val result = HubSkillInstaller.installGlobal(userHome = userHome)
         assertNull(result.warning)
         assertEquals(otherContent, Files.readString(otherOrchSkill, StandardCharsets.UTF_8))
+    }
+
+    @Test
+    fun `installToProject refuses symlinks along target path and leaves external files untouched`(@TempDir tempDir: Path) {
+        val userHome = tempDir.resolve("home")
+        val outsideDir = tempDir.resolve("outside-dir")
+        val outsideFile = tempDir.resolve("outside-file.txt")
+        Files.createDirectories(userHome)
+        Files.createDirectories(outsideDir)
+        Files.writeString(outsideFile, "KEEP_ME", StandardCharsets.UTF_8)
+
+        // Case 1: .agents directory is a symlink pointing outside the project
+        val projectWithDirLink = tempDir.resolve("proj-dir-link")
+        Files.createDirectories(projectWithDirLink)
+        Files.createSymbolicLink(projectWithDirLink.resolve(".agents"), outsideDir)
+        assertThrows(SecurityException::class.java) {
+            HubSkillInstaller.installToProject(projectRoot = projectWithDirLink, userHome = userHome)
+        }
+        assertFalse(Files.exists(outsideDir.resolve("skills/phpstorm-hub/SKILL.md")))
+
+        // Case 2: SKILL.md itself is a symlink pointing to an external file
+        val projectWithFileLink = tempDir.resolve("proj-file-link")
+        val skillDir = projectWithFileLink.resolve(".agents/skills/phpstorm-hub")
+        Files.createDirectories(skillDir)
+        Files.createSymbolicLink(skillDir.resolve("SKILL.md"), outsideFile)
+        assertThrows(SecurityException::class.java) {
+            HubSkillInstaller.installToProject(projectRoot = projectWithFileLink, userHome = userHome)
+        }
+        assertEquals("KEEP_ME", Files.readString(outsideFile, StandardCharsets.UTF_8))
+    }
+
+    @Test
+    fun `detectZedOrchCollision ignores symlinked orch skill pointing outside project`(@TempDir tempDir: Path) {
+        val userHome = tempDir.resolve("home")
+        val projectRoot = tempDir.resolve("project")
+        val outsideSecret = tempDir.resolve("outside-orch.md")
+        Files.createDirectories(userHome)
+        Files.createDirectories(projectRoot.resolve(".agents/skills/orch"))
+        Files.writeString(outsideSecret, "contains become_orchestrator marker", StandardCharsets.UTF_8)
+        Files.createSymbolicLink(projectRoot.resolve(".agents/skills/orch/SKILL.md"), outsideSecret)
+
+        assertNull(HubSkillInstaller.detectZedOrchCollision(userHome = userHome, projectRoot = projectRoot))
     }
 }

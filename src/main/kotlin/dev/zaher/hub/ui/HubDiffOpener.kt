@@ -5,6 +5,7 @@ import com.intellij.diff.DiffDialogHints
 import com.intellij.diff.DiffManager
 import com.intellij.diff.chains.SimpleDiffRequestChain
 import com.intellij.diff.requests.SimpleDiffRequest
+import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.fileTypes.FileTypeManager
@@ -48,6 +49,14 @@ object HubDiffOpener {
     }
 
     fun showTaskDiff(project: Project, task: TaskRecord, baseBranch: String) {
+        if (!TrustedProjects.isProjectTrusted(project)) {
+            Messages.showErrorDialog(
+                project,
+                "Project is not trusted. Trust this project in PhpStorm before viewing Hub diffs.",
+                "Hub Diff",
+            )
+            return
+        }
         val files = task.changedFiles.ifEmpty { task.filesChanged.map { ChangedFile(it) } }
         if (files.isEmpty()) {
             Messages.showInfoMessage(
@@ -187,6 +196,8 @@ object HubDiffOpener {
         val proc = runCatching {
             val pb = ProcessBuilder(
                 "git", "-C", worktreePath.toString(),
+                "-c", "core.fsmonitor=false",
+                "-c", "core.hooksPath=/dev/null",
                 "show", "--end-of-options", "$ref:$relPath",
             )
             val env = pb.environment()

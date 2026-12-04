@@ -243,14 +243,47 @@ class HubWorktreeManagerTest {
         val (rejectedOk, _) = manager.mergeBranch(repo, "main")
         assertFalse(rejectedOk)
 
-        // Merge hub branch into main
-        val (mergedOk, mergeMsg) = manager.mergeBranch(repo, wt.branchName)
+        // Mismatched pinned commit must be rejected
+        val (staleOk, staleMsg) = manager.mergeBranch(repo, wt.branchName, expectedCommitPrefix = "deadbee")
+        assertFalse(staleOk)
+        assertTrue(staleMsg.contains("changed since review"))
+
+        // Merge hub branch into main with matching pinned commit
+        val expectedSha = manager.gitSummary(wt.worktreePath, wt.baseCommit).headCommit
+        val (mergedOk, mergeMsg) = manager.mergeBranch(repo, wt.branchName, expectedCommitPrefix = expectedSha)
         assertTrue(mergedOk, "Expected merge to succeed: $mergeMsg")
         assertTrue(Files.isRegularFile(repo.resolve("feature.php")))
         assertFalse(manager.hasUnmergedCommits(repo, wt.branchName))
 
         manager.removeWorktree(repo, wt.worktreePath, wt.branchName, deleteBranch = true, forceDeleteBranch = false)
         assertFalse(Files.exists(wt.worktreePath, LinkOption.NOFOLLOW_LINKS))
+    }
+
+    @Test
+    fun `createWorktree refuses tracked symlink marker and leaves external target untouched`(@TempDir tmp: Path) {
+        val repo = initGitRepo(tmp.resolve("symlink-marker-app"))
+        val outsideTarget = tmp.resolve("outside-host-file.txt")
+        Files.writeString(outsideTarget, "ORIGINAL_CONTENT")
+
+        Files.createSymbolicLink(repo.resolve(HubWorktreeManager.MARKER_FILE_NAME), outsideTarget)
+        runGit(repo, "add", HubWorktreeManager.MARKER_FILE_NAME)
+        runGit(repo, "commit", "-m", "commit symlink marker")
+
+        val ex = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException::class.java) {
+            manager.createWorktree(
+                repoRoot = repo,
+                taskId = "task-evil-marker",
+                bootstrap = WorktreeBootstrapConfig(enabled = true, pathsToClone = emptyList()),
+            )
+        }
+        assertTrue(ex.message.orEmpty().contains(HubWorktreeManager.MARKER_FILE_NAME))
+        assertEquals("ORIGINAL_CONTENT", Files.readString(outsideTarget))
+        assertFalse(
+            Files.exists(
+                repo.resolve(HubWorktreeManager.WORKTREES_DIR_NAME).resolve("task-evil-marker"),
+                LinkOption.NOFOLLOW_LINKS,
+            ),
+        )
     }
 
     @Test

@@ -249,6 +249,8 @@ class HubWorktreeManager(
             execProcess(
                 command = listOf(
                     "git", "-C", canonicalRoot.toString(),
+                    "-c", "core.fsmonitor=false",
+                    "-c", "core.hooksPath=/dev/null",
                     "worktree", "remove", "--force", "--", safeWt.toString(),
                 ),
                 cwd = canonicalRoot,
@@ -260,14 +262,24 @@ class HubWorktreeManager(
         }
 
         execProcess(
-            command = listOf("git", "-C", canonicalRoot.toString(), "worktree", "prune"),
+            command = listOf(
+                "git", "-C", canonicalRoot.toString(),
+                "-c", "core.fsmonitor=false",
+                "-c", "core.hooksPath=/dev/null",
+                "worktree", "prune",
+            ),
             cwd = canonicalRoot,
             timeoutSeconds = 15,
         )
         if (deleteBranch && !branchName.isNullOrBlank() && isSafeHubBranch(branchName)) {
             val deleteFlag = if (forceDeleteBranch) "-D" else "-d"
             execProcess(
-                command = listOf("git", "-C", canonicalRoot.toString(), "branch", deleteFlag, "--", branchName),
+                command = listOf(
+                    "git", "-C", canonicalRoot.toString(),
+                    "-c", "core.fsmonitor=false",
+                    "-c", "core.hooksPath=/dev/null",
+                    "branch", deleteFlag, "--", branchName,
+                ),
                 cwd = canonicalRoot,
                 timeoutSeconds = 15,
             )
@@ -285,15 +297,33 @@ class HubWorktreeManager(
         return (countStr.trim().toIntOrNull() ?: 0) > 0
     }
 
-    fun mergeBranch(repoRoot: Path, branchName: String): Pair<Boolean, String> {
+    fun mergeBranch(
+        repoRoot: Path,
+        branchName: String,
+        expectedCommitPrefix: String? = null,
+    ): Pair<Boolean, String> {
         if (!isSafeHubBranch(branchName)) {
             return false to "Refusing to merge invalid or non-hub branch: '$branchName'"
         }
         val canonicalRoot = repoRoot.toAbsolutePath().normalize()
+        val pinnedPrefix = expectedCommitPrefix?.trim()?.takeIf { it.isNotEmpty() }
+        val mergeTarget = if (pinnedPrefix != null) {
+            if (!COMMIT_SHA_REGEX.matches(pinnedPrefix)) {
+                return false to "Refusing to merge invalid pinned commit: '$pinnedPrefix'"
+            }
+            val tipSha = runGit(canonicalRoot, listOf("rev-parse", "--verify", "refs/heads/$branchName"))?.trim()
+                ?: return false to "Could not resolve branch tip for '$branchName'."
+            if (!tipSha.startsWith(pinnedPrefix, ignoreCase = true)) {
+                return false to "Branch '$branchName' changed since review (expected $pinnedPrefix, found ${tipSha.take(7)}). Re-review the diff before merging."
+            }
+            tipSha
+        } else {
+            branchName
+        }
         val res = execProcess(
             command = listOf(
                 "git", "-C", canonicalRoot.toString(),
-                "merge", "--no-ff", "--no-edit", "--", branchName,
+                "merge", "--no-ff", "--no-edit", "--", mergeTarget,
             ),
             cwd = canonicalRoot,
             timeoutSeconds = 60,
@@ -346,6 +376,12 @@ class HubWorktreeManager(
             if (clean.isEmpty() || clean.contains("..") || clean.startsWith("\\")) return@mapNotNull null
             val relPath = runCatching { Path.of(clean) }.getOrNull() ?: return@mapNotNull null
             if (relPath.isAbsolute) return@mapNotNull null
+            for (i in 0 until relPath.nameCount) {
+                val seg = relPath.getName(i).toString().lowercase()
+                if (seg == ".git" || seg == WORKTREES_DIR_NAME || seg == MARKER_FILE_NAME) {
+                    return@mapNotNull null
+                }
+            }
 
             val src = repoRoot.resolve(relPath).normalize()
             val dst = worktreePath.resolve(relPath).normalize()
@@ -361,15 +397,16 @@ class HubWorktreeManager(
             if (!normalizedDst.startsWith(realWorktreePath) || normalizedDst == realWorktreePath) {
                 return@mapNotNull null
             }
+            if (!hasNoSymlinkAncestors(realWorktreePath, relPath)) return@mapNotNull null
             realSrc to normalizedDst
         }
 
         if (pairs.size == 1) {
-            cloneSinglePath(pairs[0].first, pairs[0].second, worktreePath, isMac)
+            cloneSinglePath(pairs[0].first, pairs[0].second, realWorktreePath, isMac)
         } else if (pairs.size > 1) {
             val executor = ioExecutor()
             val futures = pairs.map { (src, dst) ->
-                CompletableFuture.runAsync({ cloneSinglePath(src, dst, worktreePath, isMac) }, executor)
+                CompletableFuture.runAsync({ cloneSinglePath(src, dst, realWorktreePath, isMac) }, executor)
             }
             try {
                 CompletableFuture.allOf(*futures.toTypedArray()).join()
@@ -401,16 +438,26 @@ class HubWorktreeManager(
         }
     }
 
-    private fun cloneSinglePath(src: Path, dst: Path, worktreePath: Path, isMac: Boolean) {
-        dst.parent?.let { Files.createDirectories(it) }
+    private fun cloneSinglePath(src: Path, dst: Path, realWorktreePath: Path, isMac: Boolean) {
+        dst.parent?.let { parent ->
+            val relParent = runCatching { realWorktreePath.relativize(parent) }.getOrNull() ?: return
+            if (!hasNoSymlinkAncestors(realWorktreePath, relParent)) return
+            Files.createDirectories(parent)
+            val realParent = runCatching { parent.toRealPath() }.getOrNull() ?: return
+            if (!realParent.startsWith(realWorktreePath)) return
+        }
+        if (Files.isSymbolicLink(dst)) return
 
         val cloned = if (isMac) {
             val res = execProcess(
                 command = listOf("cp", "-cR", src.toString(), dst.toString()),
-                cwd = worktreePath,
+                cwd = realWorktreePath,
                 timeoutSeconds = 60,
             )
             if (res.exitCode == 0) {
+                if (Files.isDirectory(dst, LinkOption.NOFOLLOW_LINKS)) {
+                    stripSymlinks(dst)
+                }
                 true
             } else {
                 if (Files.exists(dst, LinkOption.NOFOLLOW_LINKS)) {
@@ -430,6 +477,37 @@ class HubWorktreeManager(
                 copyDirectoryFallback(src, dst)
             }
         }
+    }
+
+    private fun hasNoSymlinkAncestors(realBase: Path, relPath: Path): Boolean {
+        var cur = realBase
+        for (i in 0 until relPath.nameCount) {
+            cur = cur.resolve(relPath.getName(i))
+            if (Files.isSymbolicLink(cur)) return false
+        }
+        return true
+    }
+
+    private fun stripSymlinks(root: Path) {
+        Files.walkFileTree(
+            root,
+            object : SimpleFileVisitor<Path>() {
+                override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (Files.isSymbolicLink(dir) || attrs.isSymbolicLink) {
+                        runCatching { Files.deleteIfExists(dir) }
+                        return FileVisitResult.SKIP_SUBTREE
+                    }
+                    return FileVisitResult.CONTINUE
+                }
+
+                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (Files.isSymbolicLink(file) || attrs.isSymbolicLink) {
+                        runCatching { Files.deleteIfExists(file) }
+                    }
+                    return FileVisitResult.CONTINUE
+                }
+            },
+        )
     }
 
     private fun copyDirectoryFallback(src: Path, dst: Path) {
@@ -657,16 +735,36 @@ class HubWorktreeManager(
     }
 
     private fun writeMarker(worktreePath: Path, taskId: String, branchName: String) {
+        if (Files.isSymbolicLink(worktreePath)) {
+            throw IllegalStateException("Refusing to write marker into symlinked worktree: $worktreePath")
+        }
+        val realWorktree = worktreePath.toRealPath()
+        val marker = realWorktree.resolve(MARKER_FILE_NAME)
+        if (Files.exists(marker, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(marker)) {
+            throw IllegalStateException(
+                "Refusing to overwrite pre-existing $MARKER_FILE_NAME in worktree: $marker",
+            )
+        }
         val payload = buildJsonObject {
             put("taskId", taskId)
             put("branchName", branchName)
             put("createdAtMs", System.currentTimeMillis())
         }
-        Files.writeString(worktreePath.resolve(MARKER_FILE_NAME), payload.toString())
+        Files.writeString(
+            marker,
+            payload.toString(),
+            StandardOpenOption.CREATE_NEW,
+            StandardOpenOption.WRITE,
+        )
     }
 
     private fun runGit(cwd: Path, args: List<String>): String? {
-        val res = execProcess(listOf("git", "-C", cwd.toString()) + args, cwd, timeoutSeconds = 20)
+        val cmd = listOf(
+            "git", "-C", cwd.toString(),
+            "-c", "core.fsmonitor=false",
+            "-c", "core.hooksPath=/dev/null",
+        ) + args
+        val res = execProcess(cmd, cwd, timeoutSeconds = 20)
         return if (res.exitCode == 0) res.stdout.trimEnd('\r', '\n').ifEmpty { null } else null
     }
 

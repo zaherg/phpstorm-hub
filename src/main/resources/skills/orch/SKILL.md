@@ -12,7 +12,7 @@ Trigger on `$phub` (or `$orch` only when PhpStorm Hub MCP tools `hub_dispatch_ta
 ## Available MCP Tools
 
 - `hub_status` — Inspect the configured executor profile, installed ACP agents, and current tasks.
-- `hub_dispatch_task` — Spawn a background ACP executor in an isolated Git worktree for a scoped task (`title`, `instructions`, optional `agentId`, optional `modelId`, optional `sessionTitle`). Returns the task record immediately.
+- `hub_dispatch_task` — Spawn a background ACP executor in an isolated Git worktree for a scoped task (`title`, `instructions`, optional `sessionTitle`). Returns the task record immediately.
 - `hub_await_reports` — Wait up to 45s for dispatched comma-separated `taskIds` to complete, fail, or request user approval (`waiting_input`).
 - `hub_request_changes` — Send concrete review feedback (`taskId`, `feedback`) to an existing executor session for revision N+1.
 - `hub_approve_task` — Approve a `COMPLETED` task (`taskId`) and stop its executor process while keeping its branch for review or merge.

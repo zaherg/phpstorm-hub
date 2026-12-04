@@ -157,8 +157,28 @@ class AcpExecutorRunner {
                 title = prompt.title,
                 kind = prompt.kind,
                 options = prompt.options,
+                details = formatPermissionDetails(prompt.rawParams),
             ),
         )
+    }
+
+    private fun formatPermissionDetails(rawParams: JsonObject): String? {
+        val parts = mutableListOf<String>()
+        val toolCall = rawParams["toolCall"] as? JsonObject
+        val locs = mutableListOf<String>()
+        collectLocations(toolCall?.get("locations"), locs)
+        collectLocations(rawParams["locations"], locs)
+        if (locs.isNotEmpty()) {
+            parts.add("Targets: ${locs.distinct().joinToString(", ").take(300)}")
+        }
+        val rawInput = toolCall?.get("rawInput") ?: rawParams["rawInput"]
+        if (rawInput != null && rawInput !is kotlinx.serialization.json.JsonNull) {
+            val rendered = rawInput.toString().replace('\r', ' ').replace('\n', ' ').trim()
+            if (rendered.isNotEmpty() && rendered != "{}") {
+                parts.add("Input: ${rendered.take(400)}")
+            }
+        }
+        return parts.takeIf { it.isNotEmpty() }?.joinToString("\n")
     }
 
     private fun isSafeWorktreeKind(kind: String?): Boolean {
@@ -168,25 +188,26 @@ class AcpExecutorRunner {
 
     private fun isTargetWithinWorktree(prompt: AcpPermissionPrompt, worktreePath: Path): Boolean {
         val realWorktree = runCatching { worktreePath.toRealPath() }.getOrNull() ?: return false
-        val targetPaths = extractTargetPaths(prompt.rawParams)
+        val extracted = extractTargetPaths(prompt.rawParams) ?: return false
         val kind = prompt.kind?.lowercase().orEmpty()
-        if (kind in PATH_REQUIRED_KINDS && targetPaths.isEmpty()) {
+        if (kind in PATH_REQUIRED_KINDS && extracted.isEmpty()) {
             return false
         }
-        return targetPaths.all { rawPath -> isPathContainedInWorktree(rawPath, realWorktree) }
+        return extracted.all { rawPath -> isPathContainedInWorktree(rawPath, realWorktree, kind) }
     }
 
-    private fun extractTargetPaths(rawParams: JsonObject): List<String> {
+    private fun extractTargetPaths(rawParams: JsonObject): List<String>? {
         val paths = mutableListOf<String>()
         val toolCall = rawParams["toolCall"] as? JsonObject
 
         collectLocations(toolCall?.get("locations"), paths)
         collectLocations(rawParams["locations"], paths)
 
-        val rawInput = parseRawInputObject(toolCall?.get("rawInput"))
-            ?: parseRawInputObject(rawParams["rawInput"])
-        if (rawInput != null) {
-            collectRawInputPaths(rawInput, paths)
+        val rawInputs = listOfNotNull(toolCall?.get("rawInput"), rawParams["rawInput"])
+        for (element in rawInputs) {
+            if (element is kotlinx.serialization.json.JsonNull) continue
+            val parsed = parseRawInputObject(element) ?: return null
+            if (!collectRawInputPaths(parsed, paths)) return null
         }
         return paths
     }
@@ -215,40 +236,52 @@ class AcpExecutorRunner {
         }
     }
 
-    private fun collectRawInputPaths(obj: JsonObject, out: MutableList<String>) {
+    private fun collectRawInputPaths(obj: JsonObject, out: MutableList<String>): Boolean {
         for ((key, value) in obj) {
             val lowerKey = key.lowercase()
+            if (lowerKey in FAIL_CLOSED_RAW_INPUT_KEYS) {
+                return false
+            }
             if (lowerKey in RAW_INPUT_PATH_KEYS) {
-                collectPathValue(value, out)
+                if (!collectPathValue(value, out)) return false
             } else if (value is JsonObject) {
-                collectRawInputPaths(value, out)
+                if (!collectRawInputPaths(value, out)) return false
             } else if (value is JsonArray) {
-                for (item in value) {
-                    if (item is JsonObject) {
-                        collectRawInputPaths(item, out)
-                    }
-                }
+                if (!collectNestedArray(value, out)) return false
             }
         }
+        return true
     }
 
-    private fun collectPathValue(value: JsonElement, out: MutableList<String>) {
+    private fun collectNestedArray(arr: JsonArray, out: MutableList<String>): Boolean {
+        for (item in arr) {
+            when (item) {
+                is JsonObject -> if (!collectRawInputPaths(item, out)) return false
+                is JsonArray -> if (!collectNestedArray(item, out)) return false
+                else -> {}
+            }
+        }
+        return true
+    }
+
+    private fun collectPathValue(value: JsonElement, out: MutableList<String>): Boolean {
         when (value) {
             is JsonPrimitive -> if (value.isString && value.content.isNotBlank()) out.add(value.content)
             is JsonArray -> {
                 for (item in value) {
                     when (item) {
                         is JsonPrimitive -> if (item.isString && item.content.isNotBlank()) out.add(item.content)
-                        is JsonObject -> collectRawInputPaths(item, out)
-                        else -> {}
+                        is JsonObject -> if (!collectRawInputPaths(item, out)) return false
+                        is JsonArray -> if (!collectPathValue(item, out)) return false
                     }
                 }
             }
-            is JsonObject -> collectRawInputPaths(value, out)
+            is JsonObject -> if (!collectRawInputPaths(value, out)) return false
         }
+        return true
     }
 
-    private fun isPathContainedInWorktree(rawPath: String, realWorktree: Path): Boolean {
+    private fun isPathContainedInWorktree(rawPath: String, realWorktree: Path, kind: String): Boolean {
         val trimmed = rawPath.trim()
         if (trimmed.isEmpty() || trimmed.contains('\u0000')) return false
 
@@ -282,13 +315,18 @@ class AcpExecutorRunner {
         val resolved = resolveCanonicalPath(candidate) ?: return false
         if (!resolved.startsWith(realWorktree)) return false
 
-        if (resolved != realWorktree) {
-            val rel = realWorktree.relativize(resolved)
-            for (i in 0 until rel.nameCount) {
-                val seg = rel.getName(i).toString().lowercase()
-                if (seg == ".git" || seg == ".hub-worktree.json") {
-                    return false
-                }
+        if (resolved == realWorktree) {
+            return kind !in MUTATING_WORKTREE_KINDS
+        }
+
+        val rel = realWorktree.relativize(resolved)
+        for (i in 0 until rel.nameCount) {
+            val seg = rel.getName(i).toString().lowercase()
+            if (seg in PROTECTED_PATH_SEGMENTS) {
+                return false
+            }
+            if (seg == ".env" || (seg.startsWith(".env.") && seg !in SAFE_ENV_TEMPLATE_NAMES)) {
+                return false
             }
         }
         return true
@@ -313,7 +351,47 @@ class AcpExecutorRunner {
 
     companion object {
         private val SAFE_WORKTREE_KINDS = setOf("read", "edit", "write", "delete", "move", "search", "think")
-        private val PATH_REQUIRED_KINDS = setOf("read", "edit", "write", "delete", "move")
+        private val PATH_REQUIRED_KINDS = setOf("read", "edit", "write", "delete", "move", "search")
+        private val MUTATING_WORKTREE_KINDS = setOf("edit", "write", "delete", "move")
+        private val PROTECTED_PATH_SEGMENTS = setOf(
+            ".git",
+            ".gitmodules",
+            ".gitattributes",
+            ".hub-worktree.json",
+            ".hub-worktrees",
+            ".idea",
+            ".agents",
+            ".claude",
+            ".gemini",
+            ".codex",
+            ".cursor",
+            ".mcp.json",
+            ".vscode",
+            ".envrc",
+        )
+        private val SAFE_ENV_TEMPLATE_NAMES = setOf(
+            ".env.example",
+            ".env.sample",
+            ".env.dist",
+            ".env.template",
+        )
+        private val FAIL_CLOSED_RAW_INPUT_KEYS = setOf(
+            "cwd",
+            "workdir",
+            "working_directory",
+            "workingdirectory",
+            "root",
+            "basedir",
+            "base_dir",
+            "basepath",
+            "base_path",
+            "rootdir",
+            "root_dir",
+            "patch",
+            "diff",
+            "unified_diff",
+            "unifieddiff",
+        )
         private val RAW_INPUT_PATH_KEYS = setOf(
             "path",
             "file",
@@ -323,7 +401,12 @@ class AcpExecutorRunner {
             "target_path",
             "destination",
             "dest",
+            "dst",
             "source",
+            "src",
+            "from",
+            "to",
+            "target",
             "oldpath",
             "old_path",
             "newpath",
@@ -332,6 +415,21 @@ class AcpExecutorRunner {
             "files",
             "directory",
             "dir",
+            "dirpath",
+            "dir_path",
+            "folder",
+            "absolutepath",
+            "absolute_path",
+            "uri",
+            "fileuri",
+            "file_uri",
+            "output",
+            "outputpath",
+            "output_path",
+            "notebookpath",
+            "notebook_path",
+            "glob",
+            "include",
         )
     }
 }

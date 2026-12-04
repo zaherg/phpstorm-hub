@@ -393,7 +393,9 @@ class AcpDiscoveryService {
     private fun findExecutableOnPath(command: String, pathEnv: String): Path? {
         for (dir in pathEnv.split(File.pathSeparatorChar)) {
             if (dir.isBlank()) continue
-            val candidate = runCatching { Path.of(dir).resolve(command) }.getOrNull() ?: continue
+            val dirPath = runCatching { Path.of(dir) }.getOrNull() ?: continue
+            if (!dirPath.isAbsolute) continue
+            val candidate = runCatching { dirPath.resolve(command) }.getOrNull() ?: continue
             if (Files.isRegularFile(candidate) && Files.isExecutable(candidate)) {
                 return candidate
             }
@@ -530,8 +532,27 @@ class AcpDiscoveryService {
         internal fun sanitizeRegistryEnv(env: Map<String, String>): Map<String, String> =
             env.filterKeys { key ->
                 val upper = key.uppercase()
-                !upper.startsWith("DYLD_") && !upper.startsWith("LD_") && upper != "NODE_OPTIONS"
+                !upper.startsWith("DYLD_") &&
+                    !upper.startsWith("LD_") &&
+                    upper !in BLOCKED_REGISTRY_ENV_KEYS
             }
+
+        private val BLOCKED_REGISTRY_ENV_KEYS = setOf(
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "PATH",
+            "BASH_ENV",
+            "ENV",
+            "ZDOTDIR",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "GIT_SSH_COMMAND",
+            "GIT_EXEC_PATH",
+            "RUBYOPT",
+            "PERL5OPT",
+        )
 
         internal fun compareVersionNamesDesc(a: String, b: String): Int {
             val aParts = a.removePrefix("v").removePrefix("V").split('.')

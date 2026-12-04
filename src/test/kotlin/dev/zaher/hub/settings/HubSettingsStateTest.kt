@@ -1,7 +1,7 @@
 package dev.zaher.hub.settings
 
+import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.State
-import com.intellij.openapi.components.StoragePathMacros
 import dev.zaher.hub.domain.ApprovalPolicy
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -118,8 +118,10 @@ class HubSettingsStateTest {
 
         // Enabling project overrides resolves from project config and does not mutate app settings
         appSettings.state.forceDeleteUnmergedWorktrees = true
-        projectSettings.state.useProjectOverrides = true
-        projectSettings.state.config.forceDeleteUnmergedWorktrees = false
+        projectSettings.saveProjectOverrides(
+            useProjectOverrides = true,
+            config = HubConfigData(forceDeleteUnmergedWorktrees = false),
+        )
         assertFalse(projectSettings.effectiveConfig().forceDeleteUnmergedWorktrees)
         assertFalse(projectSettings.effectiveConfig { appSettings.state }.forceDeleteUnmergedWorktrees)
 
@@ -135,9 +137,28 @@ class HubSettingsStateTest {
     }
 
     @Test
-    fun `project settings use non-shared workspace xml storage`() {
-        val state = HubProjectSettings::class.java.getAnnotation(State::class.java)
-        assertEquals(1, state.storages.size)
-        assertEquals(StoragePathMacros.WORKSPACE_FILE, state.storages.single().value)
+    fun `project overrides are stored in app-level IDE config instead of workspace xml`() {
+        assertNull(HubProjectSettings::class.java.getAnnotation(State::class.java))
+
+        val storeService = HubProjectOverridesStore::class.java.getAnnotation(Service::class.java)
+        assertEquals(listOf(Service.Level.APP), storeService.value.toList())
+
+        val storeState = HubProjectOverridesStore::class.java.getAnnotation(State::class.java)
+        assertEquals(1, storeState.storages.size)
+        assertEquals("phpstormHubProjects.xml", storeState.storages.single().value)
+
+        val sharedStore = HubProjectOverridesStore()
+        val projectA = HubProjectSettings(HubProjectSettings.computeProjectKey("/tmp/project-a")) { sharedStore }
+        val projectB = HubProjectSettings(HubProjectSettings.computeProjectKey("/tmp/project-b")) { sharedStore }
+
+        projectA.saveProjectOverrides(
+            useProjectOverrides = true,
+            config = HubConfigData(postCreateCommand = "composer install", approvalPolicy = ApprovalPolicy.PROMPT_ALL.name),
+        )
+
+        assertTrue(projectA.state.useProjectOverrides)
+        assertEquals("composer install", projectA.state.config.postCreateCommand)
+        assertFalse(projectB.state.useProjectOverrides)
+        assertEquals("", projectB.state.config.postCreateCommand)
     }
 }

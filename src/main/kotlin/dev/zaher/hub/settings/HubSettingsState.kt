@@ -4,13 +4,15 @@ import com.intellij.openapi.components.PersistentStateComponent
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
-import com.intellij.openapi.components.StoragePathMacros
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
 import dev.zaher.hub.domain.ApprovalPolicy
 import dev.zaher.hub.domain.CustomAgentEntry
 import dev.zaher.hub.domain.ExecutorProfile
 import dev.zaher.hub.domain.WorktreeBootstrapConfig
+import java.nio.charset.StandardCharsets
+import java.nio.file.Path
+import java.security.MessageDigest
 
 data class HubConfigData(
     var executorAgentId: String = "",
@@ -91,32 +93,118 @@ data class HubProjectConfigData(
     var config: HubConfigData = HubConfigData(),
 )
 
-@Service(Service.Level.PROJECT)
-@State(name = "PhpStormHubProjectSettings", storages = [Storage(StoragePathMacros.WORKSPACE_FILE)])
-class HubProjectSettings : PersistentStateComponent<HubProjectConfigData> {
-    private var state = HubProjectConfigData()
+data class HubProjectOverridesState(
+    var projects: MutableMap<String, HubProjectConfigData> = LinkedHashMap(),
+)
 
-    override fun getState(): HubProjectConfigData = state
+@Service(Service.Level.APP)
+@State(name = "PhpStormHubProjectOverrides", storages = [Storage("phpstormHubProjects.xml")])
+class HubProjectOverridesStore : PersistentStateComponent<HubProjectOverridesState> {
+    private var state = HubProjectOverridesState()
 
-    override fun loadState(state: HubProjectConfigData) {
+    override fun getState(): HubProjectOverridesState = state
+
+    override fun loadState(state: HubProjectOverridesState) {
         this.state = state
+    }
+
+    fun getOrDefault(projectKey: String): HubProjectConfigData =
+        state.projects[projectKey] ?: HubProjectConfigData()
+
+    fun save(projectKey: String, data: HubProjectConfigData) {
+        if (!data.useProjectOverrides && data.config == HubConfigData()) {
+            state.projects.remove(projectKey)
+        } else {
+            state.projects[projectKey] = data
+        }
+    }
+
+    companion object {
+        fun getInstance(): HubProjectOverridesStore = service()
+    }
+}
+
+@Service(Service.Level.PROJECT)
+class HubProjectSettings internal constructor(
+    private val projectKey: String,
+    private val storeProvider: () -> HubProjectOverridesStore,
+) {
+    @Suppress("unused")
+    constructor(project: Project) : this(
+        projectKey = computeProjectKey(project.basePath, project.locationHash),
+        storeProvider = { HubProjectOverridesStore.getInstance() },
+    )
+
+    internal constructor() : this(
+        projectKey = "default-test-project",
+        storeProvider = HubProjectOverridesStore().let { store -> { store } },
+    )
+
+    val state: HubProjectConfigData
+        get() = storeProvider().getOrDefault(projectKey)
+
+    fun saveProjectOverrides(useProjectOverrides: Boolean, config: HubConfigData) {
+        storeProvider().save(
+            projectKey,
+            HubProjectConfigData(
+                useProjectOverrides = useProjectOverrides,
+                config = config.copy(),
+            ),
+        )
+    }
+
+    fun setUseProjectOverrides(enabled: Boolean) {
+        val current = state
+        storeProvider().save(
+            projectKey,
+            HubProjectConfigData(
+                useProjectOverrides = enabled,
+                config = current.config.copy(),
+            ),
+        )
     }
 
     fun effectiveConfig(): HubConfigData =
         effectiveConfig { HubAppSettings.getInstance().state }
 
-    internal fun effectiveConfig(appConfigProvider: () -> HubConfigData): HubConfigData =
-        if (state.useProjectOverrides) state.config else appConfigProvider()
+    internal fun effectiveConfig(appConfigProvider: () -> HubConfigData): HubConfigData {
+        val current = state
+        return if (current.useProjectOverrides) current.config else appConfigProvider()
+    }
 
     fun setForceDeleteUnmergedWorktrees(enabled: Boolean) {
         setForceDeleteUnmergedWorktrees(enabled) { HubAppSettings.getInstance().state }
     }
 
     internal fun setForceDeleteUnmergedWorktrees(enabled: Boolean, appConfigProvider: () -> HubConfigData) {
-        effectiveConfig(appConfigProvider).forceDeleteUnmergedWorktrees = enabled
+        val current = state
+        if (current.useProjectOverrides) {
+            val updated = current.config.copy(forceDeleteUnmergedWorktrees = enabled)
+            storeProvider().save(
+                projectKey,
+                HubProjectConfigData(useProjectOverrides = true, config = updated),
+            )
+        } else {
+            appConfigProvider().forceDeleteUnmergedWorktrees = enabled
+        }
     }
 
     companion object {
         fun getInstance(project: Project): HubProjectSettings = project.service()
+
+        internal fun computeProjectKey(basePath: String?, locationHash: String? = null): String {
+            val canonical = basePath?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+                val path = runCatching { Path.of(raw) }.getOrNull()
+                if (path != null) {
+                    runCatching { path.toRealPath().toString() }
+                        .getOrElse { path.toAbsolutePath().normalize().toString() }
+                } else {
+                    raw
+                }
+            } ?: locationHash?.trim()?.takeIf { it.isNotEmpty() } ?: "unknown"
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(canonical.toByteArray(StandardCharsets.UTF_8))
+            return digest.take(16).joinToString("") { "%02x".format(it) }
+        }
     }
 }

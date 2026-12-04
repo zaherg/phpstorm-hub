@@ -156,6 +156,7 @@ data class PendingPermission(
     val title: String,
     val kind: String?,
     val options: List<PermissionOption>,
+    val details: String? = null,
 )
 
 data class PermissionOption(

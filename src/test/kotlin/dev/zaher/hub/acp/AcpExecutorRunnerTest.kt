@@ -264,6 +264,157 @@ class AcpExecutorRunnerTest {
         assertTrue(prompted)
     }
 
+    @Test
+    fun `prompts user for sensitive config paths, env secrets, and mutating worktree root`(@TempDir tmp: Path) {
+        val worktree = Files.createDirectories(tmp.resolve("worktree"))
+        val sensitivePaths = listOf(
+            ".idea/workspace.xml",
+            ".agents/skills/phpstorm-hub/SKILL.md",
+            ".claude/settings.json",
+            ".gemini/settings.json",
+            ".codex/config.toml",
+            ".cursor/rules/p.mdc",
+            ".mcp.json",
+            ".vscode/tasks.json",
+            ".envrc",
+            ".gitattributes",
+            ".gitmodules",
+            ".env",
+            ".env.testing",
+            ".env.local",
+        )
+        for (path in sensitivePaths) {
+            var prompted = false
+            val prompt = makePrompt(
+                kind = "read",
+                rawParams = buildJsonObject {
+                    put("toolCall", buildJsonObject {
+                        put("rawInput", buildJsonObject { put("path", path) })
+                    })
+                },
+            )
+            val decision = runner.resolvePermission(
+                taskId = "task-1",
+                prompt = prompt,
+                policy = ApprovalPolicy.AUTO_APPROVE_WORKTREE_EDITS,
+                worktreePath = worktree,
+                isIsolatedWorktree = true,
+            ) {
+                prompted = true
+                "prompted"
+            }
+            assertEquals("prompted", decision, "Expected manual prompt for sensitive path: $path")
+            assertTrue(prompted)
+        }
+
+        // Safe .env.example template still auto-approves
+        var templatePrompted = false
+        val templateDecision = runner.resolvePermission(
+            taskId = "task-1",
+            prompt = makePrompt(
+                kind = "read",
+                rawParams = buildJsonObject {
+                    put("toolCall", buildJsonObject {
+                        put("rawInput", buildJsonObject { put("path", ".env.example") })
+                    })
+                },
+            ),
+            policy = ApprovalPolicy.AUTO_APPROVE_WORKTREE_EDITS,
+            worktreePath = worktree,
+            isIsolatedWorktree = true,
+        ) {
+            templatePrompted = true
+            "prompted"
+        }
+        assertEquals("allow-once-id", templateDecision)
+        assertTrue(!templatePrompted)
+
+        // Mutating the worktree root '.' itself must prompt
+        for (mutatingKind in listOf("delete", "move", "write", "edit")) {
+            var rootPrompted = false
+            val decision = runner.resolvePermission(
+                taskId = "task-1",
+                prompt = makePrompt(
+                    kind = mutatingKind,
+                    rawParams = buildJsonObject {
+                        put("toolCall", buildJsonObject {
+                            put("rawInput", buildJsonObject { put("path", ".") })
+                        })
+                    },
+                ),
+                policy = ApprovalPolicy.AUTO_APPROVE_WORKTREE_EDITS,
+                worktreePath = worktree,
+                isIsolatedWorktree = true,
+            ) {
+                rootPrompted = true
+                "prompted"
+            }
+            assertEquals("prompted", decision, "Expected manual prompt for $mutatingKind on '.'")
+            assertTrue(rootPrompted)
+        }
+    }
+
+    @Test
+    fun `fails closed on search without path, cwd override, non-json rawInput, and extra path keys`(@TempDir tmp: Path) {
+        val worktree = Files.createDirectories(tmp.resolve("worktree"))
+
+        val cases = listOf(
+            "search" to buildJsonObject {},
+            "search" to buildJsonObject {
+                put("toolCall", buildJsonObject {
+                    put("rawInput", buildJsonObject { put("dir_path", "/etc") })
+                })
+            },
+            "read" to buildJsonObject {
+                put("toolCall", buildJsonObject {
+                    put("rawInput", buildJsonObject {
+                        put("cwd", "/etc")
+                        put("path", "passwd")
+                    })
+                })
+            },
+            "move" to buildJsonObject {
+                put("toolCall", buildJsonObject {
+                    put("rawInput", buildJsonObject {
+                        put("source", "a.php")
+                        put("to", tmp.resolve("escape.php").toAbsolutePath().toString())
+                    })
+                })
+            },
+            "edit" to buildJsonObject {
+                put("toolCall", buildJsonObject {
+                    put("locations", buildJsonArray { add(buildJsonObject { put("path", "a.php") }) })
+                    put("rawInput", "--- /etc/passwd\n+++ /etc/passwd\n")
+                })
+            },
+            "edit" to buildJsonObject {
+                put("toolCall", buildJsonObject {
+                    put("locations", buildJsonArray { add(buildJsonObject { put("path", "a.php") }) })
+                    put("rawInput", buildJsonObject {})
+                })
+                put("rawInput", buildJsonObject {
+                    put("path", tmp.resolve("outside.php").toAbsolutePath().toString())
+                })
+            },
+        )
+
+        for ((kind, params) in cases) {
+            var prompted = false
+            val decision = runner.resolvePermission(
+                taskId = "task-1",
+                prompt = makePrompt(kind = kind, rawParams = params),
+                policy = ApprovalPolicy.AUTO_APPROVE_WORKTREE_EDITS,
+                worktreePath = worktree,
+                isIsolatedWorktree = true,
+            ) {
+                prompted = true
+                "prompted"
+            }
+            assertEquals("prompted", decision, "Expected fail-closed prompt for kind=$kind params=$params")
+            assertTrue(prompted)
+        }
+    }
+
     private fun makePrompt(
         kind: String?,
         rawParams: JsonObject,

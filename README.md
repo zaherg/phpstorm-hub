@@ -46,10 +46,10 @@ If PhpStorm shows `Cannot update plugin. Choose where it was installed from to r
 	JAVA_HOME="/path/to/PhpStorm.app/Contents/jbr/Contents/Home" ./gradlew -PlocalPhpStormPath="/path/to/PhpStorm.app" test buildPlugin
 	```
 
-2. Locate the installable archive at `build/distributions/phpstorm-hub-0.1.3.zip`.
+2. Locate the installable archive at `build/distributions/phpstorm-hub-0.1.4.zip`.
 3. Open **Settings**, then **Plugins** in PhpStorm.
 4. Click the gear icon and select **Install Plugin from Disk**.
-5. Select `build/distributions/phpstorm-hub-0.1.3.zip` and restart PhpStorm when prompted.
+5. Select `build/distributions/phpstorm-hub-0.1.4.zip` and restart PhpStorm when prompted.
 
 ## Configure PhpStorm Hub
 
@@ -88,7 +88,7 @@ You do not have to install the `$phub` skill to use PhpStorm Hub. When **Pass In
 The plugin registers these six MCP tools on PhpStorm's bundled MCP server:
 
 - `hub_status` returns the configured executor profile, installed ACP agents, and current tasks.
-- `hub_dispatch_task` spawns a background ACP executor for a scoped task with `title`, `instructions`, and optional `agentId`, `modelId`, and `sessionTitle` arguments.
+- `hub_dispatch_task` spawns a background ACP executor for a scoped task with `title`, `instructions`, and optional `sessionTitle` arguments using the executor and model configured in Settings.
 - `hub_await_reports` waits up to 45 seconds for comma-separated `taskIds` to complete, fail, or enter `waiting_input`.
 - `hub_request_changes` sends review feedback to an existing executor session for another revision.
 - `hub_approve_task` marks a completed task approved, stops its executor process, and keeps its Git branch.

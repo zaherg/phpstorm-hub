@@ -22,10 +22,12 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.nio.charset.StandardCharsets
 import java.nio.file.Path
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -77,8 +79,14 @@ class AcpStdioClient(
     private var activePromptSessionId: String? = null
     private val stderrBuffer = StringBuilder()
 
-    // Dedicated executor so blocking permission callbacks never stall the stdout JSON-RPC reader thread
-    private val callbackExecutor: ExecutorService = Executors.newCachedThreadPool { r ->
+    // Bounded executor so blocking permission callbacks never stall stdout reader or exhaust JVM threads
+    private val callbackExecutor: ExecutorService = ThreadPoolExecutor(
+        0,
+        MAX_CALLBACK_THREADS,
+        30L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(MAX_CALLBACK_QUEUE),
+    ) { r ->
         Thread(r, "hub-acp-callback").apply { isDaemon = true }
     }
 
@@ -97,7 +105,7 @@ class AcpStdioClient(
             put("protocolVersion", 1)
             put("clientInfo", buildJsonObject {
                 put("name", "phpstorm-hub")
-                put("version", "0.1.3")
+                put("version", "0.1.4")
             })
             put("clientCapabilities", buildJsonObject {})
         }
@@ -226,7 +234,9 @@ class AcpStdioClient(
         try {
             BufferedReader(InputStreamReader(process.inputStream, StandardCharsets.UTF_8), 16_384).use { reader ->
                 while (!closed.get()) {
-                    val line = reader.readLine() ?: break
+                    val line = readBoundedLine(reader, MAX_JSON_LINE_CHARS)
+                    if (line === EOF_SENTINEL) break
+                    if (line == null) continue
                     val trimmed = line.trim()
                     if (trimmed.isEmpty() || trimmed[0] != '{') continue
                     val obj = runCatching { JSON.parseToJsonElement(trimmed) as? JsonObject }.getOrNull() ?: continue
@@ -239,6 +249,32 @@ class AcpStdioClient(
             readerFinished.set(true)
             failAllPending("ACP process exited before responding (stderr: ${stderrSnapshot().takeLast(400)})")
             callbackExecutor.shutdown()
+        }
+    }
+
+    private fun readBoundedLine(reader: BufferedReader, maxChars: Int): String? {
+        val sb = StringBuilder()
+        var oversized = false
+        var sawAny = false
+        while (true) {
+            val ch = reader.read()
+            if (ch == -1) {
+                if (!sawAny) return EOF_SENTINEL
+                return if (oversized) null else sb.toString()
+            }
+            sawAny = true
+            if (ch == '\n'.code) {
+                return if (oversized) null else sb.toString()
+            }
+            if (ch == '\r'.code) continue
+            if (!oversized) {
+                if (sb.length < maxChars) {
+                    sb.append(ch.toChar())
+                } else {
+                    oversized = true
+                    sb.setLength(0)
+                }
+            }
         }
     }
 
@@ -286,10 +322,12 @@ class AcpStdioClient(
         if (method != null && idEl != null) {
             val params = msg["params"] as? JsonObject ?: JsonObject(emptyMap())
             if (!closed.get() && !callbackExecutor.isShutdown) {
-                runCatching {
+                try {
                     callbackExecutor.submit {
                         handleAgentRequest(idEl, method, params)
                     }
+                } catch (_: RejectedExecutionException) {
+                    sendAgentError(idEl, -32000, "Too many concurrent agent requests")
                 }
             }
         }
@@ -312,7 +350,10 @@ class AcpStdioClient(
                 synchronized(textLock) {
                     val active = activePromptSessionId
                     if (active == null || notifSessionId == null || notifSessionId == active) {
-                        currentTurnText.append(text)
+                        val remaining = MAX_TURN_TEXT_CHARS - currentTurnText.length
+                        if (remaining > 0) {
+                            currentTurnText.append(if (text.length <= remaining) text else text.substring(0, remaining))
+                        }
                     }
                 }
                 onTextChunk(text)
@@ -364,12 +405,16 @@ class AcpStdioClient(
             return
         }
 
+        sendAgentError(idEl, -32601, "Method not supported by phpstorm-hub: $method")
+    }
+
+    private fun sendAgentError(idEl: JsonElement, code: Int, message: String) {
         val errorResponse = buildJsonObject {
             put("jsonrpc", "2.0")
             put("id", idEl)
             put("error", buildJsonObject {
-                put("code", -32601)
-                put("message", "Method not supported by phpstorm-hub: $method")
+                put("code", code)
+                put("message", message)
             })
         }
         runCatching { writeJsonLine(errorResponse) }
@@ -399,6 +444,11 @@ class AcpStdioClient(
 
     companion object {
         private val JSON = Json { ignoreUnknownKeys = true }
+        private val EOF_SENTINEL = String()
+        private const val MAX_CALLBACK_THREADS = 4
+        private const val MAX_CALLBACK_QUEUE = 32
+        private const val MAX_JSON_LINE_CHARS = 2 * 1024 * 1024
+        private const val MAX_TURN_TEXT_CHARS = 500_000
 
         fun spawn(
             launchSpec: AgentLaunchSpec,

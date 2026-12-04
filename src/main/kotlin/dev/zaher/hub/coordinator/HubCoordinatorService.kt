@@ -51,6 +51,7 @@ class HubCoordinatorService(
     private val worktreeManager: HubWorktreeManager = HubWorktreeManager(),
     private val runner: AcpExecutorRunner = AcpExecutorRunner(),
     private val historyStore: HubHistoryStore? = null,
+    private val projectTrustChecker: () -> Boolean = { project == null || TrustedProjects.isProjectTrusted(project) },
 ) : Disposable {
     @Suppress("unused")
     constructor(project: Project) : this(
@@ -129,11 +130,13 @@ class HubCoordinatorService(
     }
 
     fun findOrphanedWorktrees(): List<OrphanedWorktree> {
+        if (!isProjectTrusted()) return emptyList()
         val root = runCatching { repoRootProvider() }.getOrNull() ?: return emptyList()
         return worktreeManager.findOrphanedWorktrees(root, tasks.keys)
     }
 
     fun hasUnmergedCommits(taskId: String): Boolean {
+        if (!isProjectTrusted()) return false
         val rec = tasks[taskId] ?: return false
         if (rec.branchName.isBlank() || rec.branchName == "HEAD") return false
         val repoRoot = runCatching { repoRootProvider() }.getOrNull() ?: return false
@@ -141,12 +144,19 @@ class HubCoordinatorService(
     }
 
     fun mergeTaskBranch(taskId: String): Pair<Boolean, String> {
-        val rec = tasks[taskId] ?: return false to "Unknown taskId: $taskId"
-        if (rec.worktreeCleaned) {
-            return false to "Worktree for task $taskId has already been cleaned."
-        }
-        if (rec.branchName.isBlank() || rec.branchName == "HEAD" || !rec.branchName.startsWith("hub/")) {
-            return false to "Task $taskId does not have an isolated Hub branch to merge."
+        requireTrustedProject()
+        val rec = stateLock.withLock {
+            val current = tasks[taskId] ?: return false to "Unknown taskId: $taskId"
+            if (current.worktreeCleaned) {
+                return false to "Worktree for task $taskId has already been cleaned."
+            }
+            if (current.state != TaskState.COMPLETED && current.state != TaskState.APPROVED) {
+                return false to "Task $taskId is ${current.state}; only COMPLETED or APPROVED tasks can be merged."
+            }
+            if (current.branchName.isBlank() || current.branchName == "HEAD" || !current.branchName.startsWith("hub/")) {
+                return false to "Task $taskId does not have an isolated Hub branch to merge."
+            }
+            current
         }
         if (rec.hasUncommittedChanges && Files.isDirectory(rec.worktreePath)) {
             val baseRef = rec.baseCommit.ifBlank { getBaseBranch(taskId) }
@@ -158,7 +168,11 @@ class HubCoordinatorService(
         val repoRoot = runCatching { repoRootProvider() }.getOrElse { e ->
             return false to (e.message ?: "Failed to resolve repository root")
         }
-        val result = worktreeManager.mergeBranch(repoRoot, rec.branchName)
+        val result = worktreeManager.mergeBranch(
+            repoRoot = repoRoot,
+            branchName = rec.branchName,
+            expectedCommitPrefix = rec.lastCommitHash,
+        )
         if (result.first) {
             appendLog(taskId, "\n[MERGED] ${result.second}\n")
         } else {
@@ -172,8 +186,6 @@ class HubCoordinatorService(
     fun dispatchTask(
         title: String,
         instructions: String,
-        agentOverride: String? = null,
-        modelOverride: String? = null,
         sessionTitle: String? = null,
     ): TaskRecord {
         requireTrustedProject()
@@ -192,7 +204,7 @@ class HubCoordinatorService(
         }
 
         val (rawProfile, bootstrap, approvalPolicy) = configProvider()
-        val effectiveAgentId = agentOverride?.trim()?.takeIf { it.isNotEmpty() } ?: rawProfile.agentId
+        val effectiveAgentId = rawProfile.agentId
         val agent = agentResolver(effectiveAgentId)
             ?: throw IllegalStateException(
                 "No runnable installed ACP agent found for '${effectiveAgentId.ifBlank { "default" }}'. Configure one under Settings | Tools | Orchestrator Hub.",
@@ -203,7 +215,7 @@ class HubCoordinatorService(
 
         val effectiveProfile = rawProfile.copy(
             agentId = agent.id,
-            modelId = modelOverride?.trim()?.takeIf { it.isNotEmpty() } ?: rawProfile.modelId ?: agent.defaultModel,
+            modelId = rawProfile.modelId ?: agent.defaultModel,
         )
         syncMaxParallel(effectiveProfile.maxParallelExecutors)
 
@@ -235,7 +247,7 @@ class HubCoordinatorService(
                 "Active task limit ($MAX_ACTIVE_TASKS) reached. Approve or cancel existing tasks before dispatching more."
             }
             check(sessionDispatchCount < MAX_DISPATCHES_PER_SESSION) {
-                "Session dispatch limit ($MAX_DISPATCHES_PER_SESSION) reached. Call hub_finish_session and confirm with the user before starting another batch."
+                "Session dispatch limit ($MAX_DISPATCHES_PER_SESSION) reached. Ask the user to click Stop All in Hub Executors to reset the batch limit."
             }
             sessionDispatchCount++
             tasks[taskId] = initial
@@ -429,7 +441,7 @@ class HubCoordinatorService(
         return cancelled
     }
 
-    fun finishSession(): List<TaskRecord> {
+    fun finishSession(resetDispatchBudget: Boolean = false): List<TaskRecord> {
         for (taskId in tasks.keys.toList()) {
             val rec = tasks[taskId] ?: continue
             if (!rec.state.isTerminal) {
@@ -440,8 +452,10 @@ class HubCoordinatorService(
                 }
             }
         }
-        stateLock.withLock {
-            sessionDispatchCount = 0
+        if (resetDispatchBudget) {
+            stateLock.withLock {
+                sessionDispatchCount = 0
+            }
         }
         return listTasks()
     }
@@ -451,6 +465,7 @@ class HubCoordinatorService(
         deleteBranch: Boolean = false,
         forceDeleteBranch: Boolean = false,
     ) {
+        requireTrustedProject()
         val rec = tasks[taskId] ?: return
         if (rec.state == TaskState.RUNNING || rec.state == TaskState.QUEUED || rec.state == TaskState.WAITING_INPUT) {
             cancelTask(taskId)
@@ -483,6 +498,7 @@ class HubCoordinatorService(
     }
 
     fun cleanAllOrphanWorktrees(): Int {
+        requireTrustedProject()
         val orphans = findOrphanedWorktrees()
         val repoRoot = runCatching { repoRootProvider() }.getOrNull() ?: return 0
         for (orphan in orphans) {
@@ -492,11 +508,15 @@ class HubCoordinatorService(
         return orphans.size
     }
 
-    fun resolvePermission(taskId: String, optionId: String?) {
+    fun resolvePermission(taskId: String, optionId: String?, expectedRequestId: String? = null) {
         var resolvedFuture: CompletableFuture<String?>? = null
         var changed = false
         stateLock.withLock {
             val queue = permissionQueues[taskId]
+            val peek = queue?.firstOrNull()
+            if (expectedRequestId != null && peek?.first?.requestId != expectedRequestId) {
+                return
+            }
             val head = queue?.removeFirstOrNull()
             if (queue != null && queue.isEmpty()) {
                 permissionQueues.remove(taskId)
@@ -847,16 +867,20 @@ class HubCoordinatorService(
                 null
             } else {
                 val queue = permissionQueues.getOrPut(taskId) { ArrayDeque() }
-                queue.addLast(entry)
-                val headPerm = queue.first().first
-                val next = current.copy(
-                    state = TaskState.WAITING_INPUT,
-                    pendingPermission = headPerm,
-                    updatedAtMs = System.currentTimeMillis(),
-                )
-                tasks[taskId] = next
-                stateChanged.signalAll()
-                next
+                if (queue.size >= MAX_QUEUED_PERMISSIONS_PER_TASK) {
+                    null
+                } else {
+                    queue.addLast(entry)
+                    val headPerm = queue.first().first
+                    val next = current.copy(
+                        state = TaskState.WAITING_INPUT,
+                        pendingPermission = headPerm,
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                    tasks[taskId] = next
+                    stateChanged.signalAll()
+                    next
+                }
             }
         } ?: return null
 
@@ -991,9 +1015,11 @@ class HubCoordinatorService(
         return futures
     }
 
+    private fun isProjectTrusted(): Boolean = projectTrustChecker()
+
     private fun requireTrustedProject() {
-        if (project != null && !TrustedProjects.isProjectTrusted(project)) {
-            throw SecurityException("Project is not trusted. Trust this project in PhpStorm before spawning Hub executors.")
+        if (!isProjectTrusted()) {
+            throw SecurityException("Project is not trusted. Trust this project in PhpStorm before running Hub operations.")
         }
     }
 
@@ -1159,6 +1185,7 @@ class HubCoordinatorService(
         private const val MAX_SESSION_TITLE_LENGTH = 120
         private const val MAX_INSTRUCTIONS_LENGTH = 50_000
         private const val MAX_FEEDBACK_LENGTH = 50_000
+        private const val MAX_QUEUED_PERMISSIONS_PER_TASK = 16
 
         fun getInstance(project: Project): HubCoordinatorService = project.service()
     }

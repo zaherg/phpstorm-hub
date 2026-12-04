@@ -203,7 +203,17 @@ class HubExecutorsPanel(private val project: Project) : JPanel(BorderLayout()), 
         cleanOrphansButton.addActionListener {
             ApplicationManager.getApplication().executeOnPooledThread {
                 if (disposed.get() || project.isDisposed) return@executeOnPooledThread
-                coordinator.cleanAllOrphanWorktrees()
+                runCatching { coordinator.cleanAllOrphanWorktrees() }
+                    .onFailure { err ->
+                        ApplicationManager.getApplication().invokeLater({
+                            if (disposed.get() || project.isDisposed) return@invokeLater
+                            Messages.showErrorDialog(
+                                project,
+                                err.message ?: err.javaClass.simpleName,
+                                "Clean Orphans Failed",
+                            )
+                        }, ModalityState.any())
+                    }
                 refreshOrphanCountAsync()
             }
         }
@@ -222,7 +232,7 @@ class HubExecutorsPanel(private val project: Project) : JPanel(BorderLayout()), 
                     addActionListener {
                         ApplicationManager.getApplication().executeOnPooledThread {
                             if (disposed.get() || project.isDisposed) return@executeOnPooledThread
-                            coordinator.finishSession()
+                            coordinator.finishSession(resetDispatchBudget = true)
                         }
                     }
                 })
@@ -308,8 +318,7 @@ class HubExecutorsPanel(private val project: Project) : JPanel(BorderLayout()), 
             if (forceDelete) {
                 ApplicationManager.getApplication().executeOnPooledThread {
                     if (disposed.get() || project.isDisposed) return@executeOnPooledThread
-                    coordinator.cleanWorktree(task.taskId, deleteBranch = true, forceDeleteBranch = true)
-                    refreshOrphanCountAsync()
+                    runCleanWorktree(task.taskId, deleteBranch = true, forceDeleteBranch = true)
                 }
                 return@addActionListener
             }
@@ -318,8 +327,7 @@ class HubExecutorsPanel(private val project: Project) : JPanel(BorderLayout()), 
                 val hasUnmergedCommits = coordinator.hasUnmergedCommits(task.taskId)
                 val hasUncommittedChanges = (coordinator.getTask(task.taskId) ?: task).hasUncommittedChanges
                 if (!hasUnmergedCommits && !hasUncommittedChanges) {
-                    coordinator.cleanWorktree(task.taskId, deleteBranch = true, forceDeleteBranch = false)
-                    refreshOrphanCountAsync()
+                    runCleanWorktree(task.taskId, deleteBranch = true, forceDeleteBranch = false)
                     return@executeOnPooledThread
                 }
                 ApplicationManager.getApplication().invokeLater({
@@ -348,15 +356,13 @@ class HubExecutorsPanel(private val project: Project) : JPanel(BorderLayout()), 
                             Messages.YES -> {
                                 ApplicationManager.getApplication().executeOnPooledThread {
                                     if (disposed.get() || project.isDisposed) return@executeOnPooledThread
-                                    coordinator.cleanWorktree(task.taskId, deleteBranch = false, forceDeleteBranch = false)
-                                    refreshOrphanCountAsync()
+                                    runCleanWorktree(task.taskId, deleteBranch = false, forceDeleteBranch = false)
                                 }
                             }
                             Messages.NO -> {
                                 ApplicationManager.getApplication().executeOnPooledThread {
                                     if (disposed.get() || project.isDisposed) return@executeOnPooledThread
-                                    coordinator.cleanWorktree(task.taskId, deleteBranch = true, forceDeleteBranch = true)
-                                    refreshOrphanCountAsync()
+                                    runCleanWorktree(task.taskId, deleteBranch = true, forceDeleteBranch = true)
                                 }
                             }
                             else -> Unit
@@ -374,8 +380,7 @@ class HubExecutorsPanel(private val project: Project) : JPanel(BorderLayout()), 
                         if (choice == Messages.YES) {
                             ApplicationManager.getApplication().executeOnPooledThread {
                                 if (disposed.get() || project.isDisposed) return@executeOnPooledThread
-                                coordinator.cleanWorktree(task.taskId, deleteBranch = true, forceDeleteBranch = false)
-                                refreshOrphanCountAsync()
+                                runCleanWorktree(task.taskId, deleteBranch = true, forceDeleteBranch = false)
                             }
                         }
                     }
@@ -498,6 +503,22 @@ class HubExecutorsPanel(private val project: Project) : JPanel(BorderLayout()), 
         return cachedTasks.firstOrNull { it.taskId == id }
     }
 
+    private fun runCleanWorktree(taskId: String, deleteBranch: Boolean, forceDeleteBranch: Boolean) {
+        runCatching {
+            coordinator.cleanWorktree(taskId, deleteBranch = deleteBranch, forceDeleteBranch = forceDeleteBranch)
+        }.onFailure { err ->
+            ApplicationManager.getApplication().invokeLater({
+                if (disposed.get() || project.isDisposed) return@invokeLater
+                Messages.showErrorDialog(
+                    project,
+                    err.message ?: err.javaClass.simpleName,
+                    "Clean Worktree Failed",
+                )
+            }, ModalityState.any())
+        }
+        refreshOrphanCountAsync()
+    }
+
     private fun refreshOrphanCountAsync() {
         ApplicationManager.getApplication().executeOnPooledThread {
             if (disposed.get() || project.isDisposed) return@executeOnPooledThread
@@ -585,19 +606,32 @@ class HubExecutorsPanel(private val project: Project) : JPanel(BorderLayout()), 
         permissionButtonsBar.removeAll()
         val perm = task?.pendingPermission
         if (task != null && perm != null) {
-            permissionPromptArea.text = "Approval needed: ${perm.title}"
+            val kindTag = perm.kind?.takeIf { it.isNotBlank() }?.let { " [$it]" }.orEmpty()
+            val detailSuffix = perm.details?.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
+            permissionPromptArea.text = "Approval needed$kindTag: ${perm.title}$detailSuffix"
+            val buttons = mutableListOf<JButton>()
+            val disableAll = { buttons.forEach { it.isEnabled = false } }
             for (opt in perm.options) {
-                permissionButtonsBar.add(JButton(opt.name).disableHtml().apply {
+                val optKindSuffix = opt.kind?.takeIf { it.isNotBlank() && !opt.name.contains(it, ignoreCase = true) }
+                    ?.let { " ($it)" }
+                    .orEmpty()
+                val btn = JButton("${opt.name}$optKindSuffix").disableHtml().apply {
                     addActionListener {
-                        coordinator.resolvePermission(task.taskId, opt.optionId)
+                        disableAll()
+                        coordinator.resolvePermission(task.taskId, opt.optionId, expectedRequestId = perm.requestId)
                     }
-                })
-            }
-            permissionButtonsBar.add(JButton("Deny").disableHtml().apply {
-                addActionListener {
-                    coordinator.resolvePermission(task.taskId, null)
                 }
-            })
+                buttons.add(btn)
+                permissionButtonsBar.add(btn)
+            }
+            val denyBtn = JButton("Deny").disableHtml().apply {
+                addActionListener {
+                    disableAll()
+                    coordinator.resolvePermission(task.taskId, null, expectedRequestId = perm.requestId)
+                }
+            }
+            buttons.add(denyBtn)
+            permissionButtonsBar.add(denyBtn)
             permissionBar.isVisible = true
         } else {
             permissionPromptArea.text = ""

@@ -65,8 +65,6 @@ class HubMcpToolset : McpToolset {
     suspend fun hub_dispatch_task(
         @McpDescription("Short task title") title: String,
         @McpDescription("Self-contained brief: goal, exact files, requirements, non-goals, and verify commands") instructions: String,
-        @McpDescription("Optional installed ACP agent ID override") agentId: String? = null,
-        @McpDescription("Optional model ID override") modelId: String? = null,
         @McpDescription("Optional short chat or session title used to group related tasks in Hub Executors") sessionTitle: String? = null,
     ): String = runTool {
         val project = currentCoroutineContext().project
@@ -75,8 +73,6 @@ class HubMcpToolset : McpToolset {
             val rec = coordinator.dispatchTask(
                 title = title,
                 instructions = instructions,
-                agentOverride = agentId?.trim()?.takeIf { it.isNotEmpty() },
-                modelOverride = modelId?.trim()?.takeIf { it.isNotEmpty() },
                 sessionTitle = sessionTitle?.trim()?.takeIf { it.isNotEmpty() },
             )
             rec.toJson().toString()
@@ -134,7 +130,7 @@ class HubMcpToolset : McpToolset {
     suspend fun hub_finish_session(): String = runTool {
         val project = currentCoroutineContext().project
         withContext(Dispatchers.IO) {
-            val tasks = HubCoordinatorService.getInstance(project).finishSession()
+            val tasks = HubCoordinatorService.getInstance(project).finishSession(resetDispatchBudget = false)
             buildJsonObject {
                 put("status", "finished")
                 put("tasks", buildJsonArray {

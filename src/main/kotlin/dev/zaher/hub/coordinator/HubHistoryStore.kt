@@ -23,6 +23,7 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 
 /**
@@ -100,13 +101,27 @@ class HubHistoryStore(private val rootDir: Path) {
     private fun writeAtomic(target: Path, content: String) {
         runCatching {
             Files.createDirectories(target.parent)
-            val tmp = target.parent.resolve("${target.fileName}.tmp")
-            Files.writeString(tmp, content, StandardCharsets.UTF_8)
+            restrictPermissions(target.parent, OWNER_DIR_PERMS)
+            val tmp = Files.createTempFile(target.parent, "${target.fileName}.", ".tmp")
             try {
-                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING)
+                restrictPermissions(tmp, OWNER_FILE_PERMS)
+                Files.writeString(tmp, content, StandardCharsets.UTF_8)
+                try {
+                    Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING)
+                }
+                restrictPermissions(target, OWNER_FILE_PERMS)
+            } catch (t: Throwable) {
+                runCatching { Files.deleteIfExists(tmp) }
+                throw t
             }
+        }
+    }
+
+    private fun restrictPermissions(path: Path, perms: String) {
+        runCatching {
+            Files.setPosixFilePermissions(path, PosixFilePermissions.fromString(perms))
         }
     }
 
@@ -137,8 +152,8 @@ class HubHistoryStore(private val rootDir: Path) {
         })
         put("hasUncommittedChanges", task.hasUncommittedChanges)
         put("worktreeCleaned", task.worktreeCleaned)
-        task.summary?.let { put("summary", it) }
-        task.errorMessage?.let { put("errorMessage", it) }
+        task.summary?.let { put("summary", it.take(MAX_STORED_SUMMARY)) }
+        task.errorMessage?.let { put("errorMessage", it.take(MAX_STORED_ERROR)) }
         put("createdAtMs", task.createdAtMs)
         put("updatedAtMs", task.updatedAtMs)
     }
@@ -208,6 +223,10 @@ class HubHistoryStore(private val rootDir: Path) {
         private const val MAX_PERSISTED_TASKS = 50
         private const val MAX_LOG_CHARS = 200_000
         private const val MAX_STORED_INSTRUCTIONS = 20_000
+        private const val MAX_STORED_SUMMARY = 20_000
+        private const val MAX_STORED_ERROR = 4_000
+        private const val OWNER_DIR_PERMS = "rwx------"
+        private const val OWNER_FILE_PERMS = "rw-------"
         private val SAFE_TASK_ID = Regex("^[A-Za-z0-9_-]{1,64}$")
 
         fun forProjectRoot(repoRoot: Path): HubHistoryStore {
@@ -217,7 +236,7 @@ class HubHistoryStore(private val rootDir: Path) {
                 .take(8)
                 .joinToString("") { "%02x".format(it) }
             val systemDir = runCatching { Path.of(PathManager.getSystemPath()) }
-                .getOrElse { Path.of(System.getProperty("java.io.tmpdir")) }
+                .getOrElse { Path.of(System.getProperty("user.home")).resolve(".cache") }
             return HubHistoryStore(systemDir.resolve("phpstorm-hub").resolve("history").resolve(digest))
         }
     }
