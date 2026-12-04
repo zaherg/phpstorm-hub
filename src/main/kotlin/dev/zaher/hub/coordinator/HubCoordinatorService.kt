@@ -1,0 +1,1165 @@
+package dev.zaher.hub.coordinator
+
+import com.intellij.ide.trustedProjects.TrustedProjects
+import com.intellij.openapi.Disposable
+import com.intellij.openapi.components.Service
+import com.intellij.openapi.components.service
+import com.intellij.openapi.project.Project
+import dev.zaher.hub.acp.AcpExecutorRunner
+import dev.zaher.hub.acp.AcpExecutorSession
+import dev.zaher.hub.discovery.AcpDiscoveryService
+import dev.zaher.hub.domain.ApprovalPolicy
+import dev.zaher.hub.domain.DiscoveredAgent
+import dev.zaher.hub.domain.ExecutorProfile
+import dev.zaher.hub.domain.PendingPermission
+import dev.zaher.hub.domain.TaskRecord
+import dev.zaher.hub.domain.TaskState
+import dev.zaher.hub.domain.WorktreeBootstrapConfig
+import dev.zaher.hub.git.HubWorktreeManager
+import dev.zaher.hub.git.OrphanedWorktree
+import dev.zaher.hub.settings.HubProjectSettings
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+interface HubStateListener {
+    fun onTasksChanged(tasks: List<TaskRecord>)
+    fun onLogAppended(taskId: String, chunk: String)
+}
+
+/**
+ * Project coordinator owning task state, worktrees, live ACP executor sessions,
+ * and persistent task/log history stored outside the repository under IntelliJ's system path.
+ */
+@Service(Service.Level.PROJECT)
+class HubCoordinatorService(
+    private val project: Project?,
+    private val repoRootProvider: () -> Path,
+    private val configProvider: () -> Triple<ExecutorProfile, WorktreeBootstrapConfig, ApprovalPolicy>,
+    private val agentResolver: (String) -> DiscoveredAgent?,
+    private val worktreeManager: HubWorktreeManager = HubWorktreeManager(),
+    private val runner: AcpExecutorRunner = AcpExecutorRunner(),
+    private val historyStore: HubHistoryStore? = null,
+) : Disposable {
+    @Suppress("unused")
+    constructor(project: Project) : this(
+        project = project,
+        repoRootProvider = {
+            val base = project.basePath ?: throw IllegalStateException("Project has no basePath")
+            Path.of(base)
+        },
+        configProvider = {
+            val cfg = HubProjectSettings.getInstance(project).effectiveConfig()
+            Triple(cfg.toExecutorProfile(), cfg.toWorktreeBootstrap(), cfg.toApprovalPolicy())
+        },
+        agentResolver = { requestedId ->
+            val cfg = HubProjectSettings.getInstance(project).effectiveConfig()
+            val agents = service<AcpDiscoveryService>().discover(cfg.toCustomAgents())
+            if (requestedId.isNotBlank()) {
+                agents.firstOrNull { it.id == requestedId || it.displayName.equals(requestedId, ignoreCase = true) }
+            } else {
+                agents.firstOrNull { it.authMode.canSpawnDirectly }
+            }
+        },
+        historyStore = project.basePath?.let { HubHistoryStore.forProjectRoot(Path.of(it)) },
+    )
+
+    private val tasks = ConcurrentHashMap<String, TaskRecord>()
+    private val restoredTaskIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val baseBranches = ConcurrentHashMap<String, String>()
+    private val sessions = ConcurrentHashMap<String, AcpExecutorSession>()
+    private val logs = ConcurrentHashMap<String, StringBuilder>()
+    private val permissionQueues = HashMap<String, ArrayDeque<Pair<PendingPermission, CompletableFuture<String?>>>>()
+    private val listeners = CopyOnWriteArrayList<HubStateListener>()
+    private val workerThreadSeq = AtomicInteger(0)
+    private val workerPool: ExecutorService = Executors.newFixedThreadPool(MAX_PARALLEL_WORKERS) { r ->
+        Thread(r, "hub-executor-worker-${workerThreadSeq.incrementAndGet()}").apply { isDaemon = true }
+    }
+    private val persistenceExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "hub-history-writer").apply { isDaemon = true }
+    }
+    private val stateLock = ReentrantLock()
+    private val stateChanged = stateLock.newCondition()
+    private val disposed = AtomicBoolean(false)
+    private var activeWorkers = 0
+    private var configuredMaxParallel = 2
+    private var sessionDispatchCount = 0
+
+    init {
+        loadPersistedHistory()
+    }
+
+    @Volatile
+    internal var permissionTimeoutMillis: Long = TimeUnit.MINUTES.toMillis(30)
+
+    fun addListener(listener: HubStateListener) {
+        listeners.add(listener)
+    }
+
+    fun removeListener(listener: HubStateListener) {
+        listeners.remove(listener)
+    }
+
+    fun listTasks(): List<TaskRecord> =
+        tasks.values.sortedBy { it.createdAtMs }
+
+    fun getTask(taskId: String): TaskRecord? = tasks[taskId]
+
+    fun getBaseBranch(taskId: String): String = baseBranches[taskId] ?: "HEAD"
+
+    fun getLog(taskId: String): String {
+        logs[taskId]?.let { return synchronized(it) { it.toString() } }
+        val loaded = historyStore?.loadLog(taskId).orEmpty()
+        if (loaded.isNotEmpty()) {
+            val sb = logs.computeIfAbsent(taskId) { StringBuilder(loaded) }
+            return synchronized(sb) { sb.toString() }
+        }
+        return ""
+    }
+
+    fun findOrphanedWorktrees(): List<OrphanedWorktree> {
+        val root = runCatching { repoRootProvider() }.getOrNull() ?: return emptyList()
+        return worktreeManager.findOrphanedWorktrees(root, tasks.keys)
+    }
+
+    fun hasUnmergedCommits(taskId: String): Boolean {
+        val rec = tasks[taskId] ?: return false
+        if (rec.branchName.isBlank() || rec.branchName == "HEAD") return false
+        val repoRoot = runCatching { repoRootProvider() }.getOrNull() ?: return false
+        return runCatching { worktreeManager.hasUnmergedCommits(repoRoot, rec.branchName) }.getOrDefault(false)
+    }
+
+    fun mergeTaskBranch(taskId: String): Pair<Boolean, String> {
+        val rec = tasks[taskId] ?: return false to "Unknown taskId: $taskId"
+        if (rec.worktreeCleaned) {
+            return false to "Worktree for task $taskId has already been cleaned."
+        }
+        if (rec.branchName.isBlank() || rec.branchName == "HEAD" || !rec.branchName.startsWith("hub/")) {
+            return false to "Task $taskId does not have an isolated Hub branch to merge."
+        }
+        if (rec.hasUncommittedChanges && Files.isDirectory(rec.worktreePath)) {
+            val baseRef = rec.baseCommit.ifBlank { getBaseBranch(taskId) }
+            val freshGit = runCatching { worktreeManager.gitSummary(rec.worktreePath, baseRef) }.getOrNull()
+            if (freshGit == null || freshGit.hasUncommittedChanges) {
+                return false to "Task $taskId has uncommitted changes in ${rec.worktreePath}. Commit or stash them before merging."
+            }
+        }
+        val repoRoot = runCatching { repoRootProvider() }.getOrElse { e ->
+            return false to (e.message ?: "Failed to resolve repository root")
+        }
+        val result = worktreeManager.mergeBranch(repoRoot, rec.branchName)
+        if (result.first) {
+            appendLog(taskId, "\n[MERGED] ${result.second}\n")
+        } else {
+            appendLog(taskId, "\n[MERGE FAILED] ${result.second}\n")
+        }
+        persistLogAsync(taskId)
+        notifyTasksChanged()
+        return result
+    }
+
+    fun dispatchTask(
+        title: String,
+        instructions: String,
+        agentOverride: String? = null,
+        modelOverride: String? = null,
+        sessionTitle: String? = null,
+    ): TaskRecord {
+        requireTrustedProject()
+        checkNotDisposed()
+
+        val trimmedTitle = title.trim()
+        val trimmedInstructions = instructions.trim()
+        val trimmedSessionTitle = sessionTitle?.trim()?.take(MAX_SESSION_TITLE_LENGTH)?.takeIf { it.isNotEmpty() }
+        require(trimmedTitle.isNotEmpty()) { "Task title cannot be blank" }
+        require(trimmedTitle.length <= MAX_TITLE_LENGTH) {
+            "Task title exceeds maximum length of $MAX_TITLE_LENGTH characters"
+        }
+        require(trimmedInstructions.isNotEmpty()) { "Task instructions cannot be blank" }
+        require(trimmedInstructions.length <= MAX_INSTRUCTIONS_LENGTH) {
+            "Task instructions exceed maximum length of $MAX_INSTRUCTIONS_LENGTH characters"
+        }
+
+        val (rawProfile, bootstrap, approvalPolicy) = configProvider()
+        val effectiveAgentId = agentOverride?.trim()?.takeIf { it.isNotEmpty() } ?: rawProfile.agentId
+        val agent = agentResolver(effectiveAgentId)
+            ?: throw IllegalStateException(
+                "No runnable installed ACP agent found for '${effectiveAgentId.ifBlank { "default" }}'. Configure one under Settings | Tools | Hub.",
+            )
+        require(agent.authMode.canSpawnDirectly) {
+            "${agent.displayName} uses JetBrains AI auth and cannot be spawned directly. Pick an externally authenticated agent in Settings | Tools | Hub."
+        }
+
+        val effectiveProfile = rawProfile.copy(
+            agentId = agent.id,
+            modelId = modelOverride?.trim()?.takeIf { it.isNotEmpty() } ?: rawProfile.modelId ?: agent.defaultModel,
+        )
+        syncMaxParallel(effectiveProfile.maxParallelExecutors)
+
+        val repoRoot = repoRootProvider()
+        val taskId = "t-${UUID.randomUUID().toString().substring(0, 8)}"
+        val worktreePath = if (bootstrap.enabled) {
+            repoRoot.resolve(HubWorktreeManager.WORKTREES_DIR_NAME).resolve(taskId)
+        } else {
+            repoRoot
+        }
+
+        val initial = TaskRecord(
+            taskId = taskId,
+            title = trimmedTitle,
+            sessionTitle = trimmedSessionTitle,
+            instructions = trimmedInstructions,
+            state = TaskState.QUEUED,
+            revision = 1,
+            branchName = if (bootstrap.enabled) "hub/$taskId" else "HEAD",
+            worktreePath = worktreePath,
+            agentId = agent.id,
+            modelId = effectiveProfile.modelId,
+        )
+
+        stateLock.withLock {
+            checkNotDisposed()
+            val activeCount = tasks.values.count { !it.state.isTerminal && it.taskId !in restoredTaskIds }
+            check(activeCount < MAX_ACTIVE_TASKS) {
+                "Active task limit ($MAX_ACTIVE_TASKS) reached. Approve or cancel existing tasks before dispatching more."
+            }
+            check(sessionDispatchCount < MAX_DISPATCHES_PER_SESSION) {
+                "Session dispatch limit ($MAX_DISPATCHES_PER_SESSION) reached. Call hub_finish_session and confirm with the user before starting another batch."
+            }
+            sessionDispatchCount++
+            tasks[taskId] = initial
+            stateChanged.signalAll()
+        }
+        notifyTasksChanged()
+
+        submitWorkerTask(taskId) {
+            executeInitialTurn(taskId, repoRoot, agent, effectiveProfile, bootstrap, approvalPolicy)
+        }
+        return initial
+    }
+
+    fun requestChanges(taskId: String, feedback: String): TaskRecord {
+        requireTrustedProject()
+        checkNotDisposed()
+
+        val trimmedFeedback = feedback.trim()
+        require(trimmedFeedback.isNotEmpty()) { "Review feedback cannot be blank" }
+        require(trimmedFeedback.length <= MAX_FEEDBACK_LENGTH) {
+            "Review feedback exceeds maximum length of $MAX_FEEDBACK_LENGTH characters"
+        }
+
+        val (rawProfile, _, approvalPolicy) = configProvider()
+        syncMaxParallel(rawProfile.maxParallelExecutors)
+
+        val updated = stateLock.withLock {
+            checkNotDisposed()
+            val existing = tasks[taskId] ?: throw IllegalArgumentException("Unknown taskId: $taskId")
+            require(existing.state == TaskState.COMPLETED || existing.state == TaskState.FAILED) {
+                "Task $taskId is ${existing.state}; only COMPLETED or FAILED tasks accept request_changes."
+            }
+            require(existing.revision < MAX_REVISIONS_PER_TASK) {
+                "Task $taskId reached the maximum revision cap ($MAX_REVISIONS_PER_TASK). Pause and escalate to the user."
+            }
+            if (existing.state == TaskState.FAILED && isRateLimitOrAuthError(existing.errorMessage)) {
+                throw IllegalStateException(
+                    "Task $taskId failed with a rate-limit, quota, or authentication error (${existing.errorMessage}). Stop automatic retries and escalate to the user.",
+                )
+            }
+            require(!existing.worktreeCleaned && Files.isDirectory(existing.worktreePath)) {
+                "Worktree for task $taskId has been cleaned or no longer exists."
+            }
+            val next = existing.copy(
+                state = TaskState.QUEUED,
+                revision = existing.revision + 1,
+                summary = null,
+                errorMessage = null,
+                pendingPermission = null,
+                updatedAtMs = System.currentTimeMillis(),
+            )
+            tasks[taskId] = next
+            restoredTaskIds.remove(taskId)
+            stateChanged.signalAll()
+            next
+        }
+        notifyTasksChanged()
+        appendLog(taskId, "\n--- Revision ${updated.revision} feedback ---\n$trimmedFeedback\n")
+
+        submitWorkerTask(taskId) {
+            executeRevisionTurn(taskId, trimmedFeedback, rawProfile, approvalPolicy)
+        }
+        return updated
+    }
+
+    fun retryTask(taskId: String): TaskRecord {
+        requireTrustedProject()
+        checkNotDisposed()
+
+        val existingSnapshot = stateLock.withLock {
+            checkNotDisposed()
+            val existing = tasks[taskId] ?: throw IllegalArgumentException("Unknown taskId: $taskId")
+            require(existing.state == TaskState.FAILED) {
+                "Task $taskId is ${existing.state}; only FAILED tasks can be retried."
+            }
+            require(!existing.worktreeCleaned) {
+                "Worktree for task $taskId has been cleaned and cannot be retried."
+            }
+            existing
+        }
+
+        val (rawProfile, bootstrap, approvalPolicy) = configProvider()
+        val agent = agentResolver(existingSnapshot.agentId)
+            ?: throw IllegalStateException("Agent '${existingSnapshot.agentId}' is no longer installed.")
+        require(agent.authMode.canSpawnDirectly) {
+            "${agent.displayName} uses JetBrains AI auth and cannot be spawned directly. Pick an externally authenticated agent in Settings | Tools | Hub."
+        }
+        val effectiveProfile = rawProfile.copy(
+            agentId = agent.id,
+            modelId = existingSnapshot.modelId ?: rawProfile.modelId ?: agent.defaultModel,
+        )
+        syncMaxParallel(effectiveProfile.maxParallelExecutors)
+        val repoRoot = repoRootProvider()
+
+        closeSession(taskId)
+
+        val updated = stateLock.withLock {
+            checkNotDisposed()
+            val current = tasks[taskId] ?: throw IllegalArgumentException("Unknown taskId: $taskId")
+            require(current.state == TaskState.FAILED) {
+                "Task $taskId is ${current.state}; only FAILED tasks can be retried."
+            }
+            require(current.revision < MAX_REVISIONS_PER_TASK) {
+                "Task $taskId reached the maximum revision cap ($MAX_REVISIONS_PER_TASK)."
+            }
+            require(!current.worktreeCleaned) {
+                "Worktree for task $taskId has been cleaned and cannot be retried."
+            }
+            val next = current.copy(
+                state = TaskState.QUEUED,
+                revision = current.revision + 1,
+                summary = null,
+                errorMessage = null,
+                pendingPermission = null,
+                updatedAtMs = System.currentTimeMillis(),
+            )
+            tasks[taskId] = next
+            restoredTaskIds.remove(taskId)
+            stateChanged.signalAll()
+            next
+        }
+        notifyTasksChanged()
+        appendLog(taskId, "\n--- Retry (revision ${updated.revision}) ---\n")
+
+        val canonicalRoot = repoRoot.toAbsolutePath().normalize()
+        val canonicalWt = updated.worktreePath.toAbsolutePath().normalize()
+        val hasReadyWorktree = Files.isDirectory(canonicalWt) && (
+            canonicalWt == canonicalRoot ||
+                Files.isRegularFile(canonicalWt.resolve(HubWorktreeManager.MARKER_FILE_NAME))
+            )
+
+        submitWorkerTask(taskId) {
+            if (hasReadyWorktree) {
+                executeRevisionTurn(taskId, feedback = null, effectiveProfile, approvalPolicy)
+            } else {
+                executeInitialTurn(taskId, repoRoot, agent, effectiveProfile, bootstrap, approvalPolicy)
+            }
+        }
+        return updated
+    }
+
+    fun approveTask(taskId: String): TaskRecord {
+        var sessionToClose: AcpExecutorSession? = null
+        val approved = stateLock.withLock {
+            val existing = tasks[taskId] ?: throw IllegalArgumentException("Unknown taskId: $taskId")
+            require(existing.state == TaskState.COMPLETED) {
+                "Task $taskId is ${existing.state}; only COMPLETED tasks can be approved."
+            }
+            val next = existing.copy(
+                state = TaskState.APPROVED,
+                pendingPermission = null,
+                updatedAtMs = System.currentTimeMillis(),
+            )
+            tasks[taskId] = next
+            sessionToClose = sessions.remove(taskId)
+            stateChanged.signalAll()
+            next
+        }
+        sessionToClose?.let { runCatching { it.close() } }
+        notifyTasksChanged()
+        return approved
+    }
+
+    fun cancelTask(taskId: String): TaskRecord? {
+        // Mark CANCELLED atomically before killing the process so worker catch blocks never overwrite CANCELLED with FAILED
+        var drainedFutures: List<CompletableFuture<String?>> = emptyList()
+        var sessionToClose: AcpExecutorSession? = null
+        val cancelled = stateLock.withLock {
+            val existing = tasks[taskId] ?: return null
+            if (existing.state.isTerminal) return existing
+            val next = existing.copy(
+                state = TaskState.CANCELLED,
+                pendingPermission = null,
+                updatedAtMs = System.currentTimeMillis(),
+            )
+            tasks[taskId] = next
+            drainedFutures = drainPermissionsLocked(taskId)
+            sessionToClose = sessions.remove(taskId)
+            stateChanged.signalAll()
+            next
+        }
+        for (future in drainedFutures) {
+            future.complete(null)
+        }
+        sessionToClose?.let {
+            runCatching { it.cancel() }
+            runCatching { it.close() }
+        }
+        persistLogAsync(taskId)
+        notifyTasksChanged()
+        return cancelled
+    }
+
+    fun finishSession(): List<TaskRecord> {
+        for (taskId in tasks.keys.toList()) {
+            val rec = tasks[taskId] ?: continue
+            if (!rec.state.isTerminal) {
+                if (rec.state == TaskState.RUNNING || rec.state == TaskState.QUEUED || rec.state == TaskState.WAITING_INPUT) {
+                    cancelTask(taskId)
+                } else {
+                    closeSession(taskId)
+                }
+            }
+        }
+        stateLock.withLock {
+            sessionDispatchCount = 0
+        }
+        return listTasks()
+    }
+
+    fun cleanWorktree(
+        taskId: String,
+        deleteBranch: Boolean = false,
+        forceDeleteBranch: Boolean = false,
+    ) {
+        val rec = tasks[taskId] ?: return
+        if (rec.state == TaskState.RUNNING || rec.state == TaskState.QUEUED || rec.state == TaskState.WAITING_INPUT) {
+            cancelTask(taskId)
+        } else {
+            closeSession(taskId)
+        }
+        val repoRoot = repoRootProvider()
+        worktreeManager.removeWorktree(
+            repoRoot = repoRoot,
+            worktreePath = rec.worktreePath,
+            branchName = rec.branchName,
+            deleteBranch = deleteBranch,
+            forceDeleteBranch = forceDeleteBranch,
+        )
+        stateLock.withLock {
+            val latest = tasks[taskId]
+            if (latest != null) {
+                tasks[taskId] = latest.copy(
+                    worktreeCleaned = true,
+                    filesChanged = emptyList(),
+                    changedFiles = emptyList(),
+                    hasUncommittedChanges = false,
+                    updatedAtMs = System.currentTimeMillis(),
+                )
+                stateChanged.signalAll()
+            }
+        }
+        baseBranches.remove(taskId)
+        notifyTasksChanged()
+    }
+
+    fun cleanAllOrphanWorktrees(): Int {
+        val orphans = findOrphanedWorktrees()
+        val repoRoot = runCatching { repoRootProvider() }.getOrNull() ?: return 0
+        for (orphan in orphans) {
+            worktreeManager.removeWorktree(repoRoot, orphan.worktreePath, orphan.branchName)
+        }
+        if (orphans.isNotEmpty()) notifyTasksChanged()
+        return orphans.size
+    }
+
+    fun resolvePermission(taskId: String, optionId: String?) {
+        var resolvedFuture: CompletableFuture<String?>? = null
+        var changed = false
+        stateLock.withLock {
+            val queue = permissionQueues[taskId]
+            val head = queue?.removeFirstOrNull()
+            if (queue != null && queue.isEmpty()) {
+                permissionQueues.remove(taskId)
+            }
+            resolvedFuture = head?.second
+            val rec = tasks[taskId]
+            if (rec != null && rec.state == TaskState.WAITING_INPUT) {
+                val nextHead = queue?.firstOrNull()?.first
+                tasks[taskId] = if (nextHead != null) {
+                    rec.copy(
+                        pendingPermission = nextHead,
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                } else {
+                    rec.copy(
+                        state = TaskState.RUNNING,
+                        pendingPermission = null,
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                }
+                stateChanged.signalAll()
+                changed = true
+            }
+        }
+        if (changed) notifyTasksChanged()
+        resolvedFuture?.complete(optionId)
+    }
+
+    fun awaitReports(taskIds: List<String>, anyMode: Boolean = false, timeoutSeconds: Int = 35): Pair<String, List<TaskRecord>> {
+        val ids = taskIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        require(ids.isNotEmpty()) { "At least one taskId is required" }
+        val missing = ids.filter { !tasks.containsKey(it) }
+        require(missing.isEmpty()) { "Unknown taskId(s): ${missing.joinToString(", ")}" }
+
+        val clampedSec = timeoutSeconds.coerceIn(5, 45)
+        val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(clampedSec.toLong())
+
+        stateLock.withLock {
+            while (true) {
+                val snapshot = ids.mapNotNull { tasks[it] }
+                if (disposed.get()) {
+                    return "disposed" to snapshot
+                }
+                if (snapshot.any { it.state == TaskState.WAITING_INPUT }) {
+                    return "waiting_input" to snapshot
+                }
+                val done = if (anyMode) {
+                    snapshot.any { it.state.isReportable }
+                } else {
+                    snapshot.all { it.state.isReportable }
+                }
+                if (done) {
+                    return "done" to snapshot
+                }
+                val remaining = deadlineNanos - System.nanoTime()
+                if (remaining <= 0L) {
+                    return "running" to snapshot
+                }
+                try {
+                    stateChanged.awaitNanos(remaining)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return "interrupted" to snapshot
+                }
+            }
+        }
+    }
+
+    private fun executeInitialTurn(
+        taskId: String,
+        repoRoot: Path,
+        agent: DiscoveredAgent,
+        profile: ExecutorProfile,
+        bootstrap: WorktreeBootstrapConfig,
+        approvalPolicy: ApprovalPolicy,
+    ) {
+        if (!acquireWorkerSlot(taskId)) return
+        try {
+            val current = stateLock.withLock {
+                val rec = tasks[taskId]
+                if (rec == null || rec.state == TaskState.CANCELLED || disposed.get()) null else rec
+            } ?: return
+
+            appendLog(taskId, "Preparing worktree for ${current.taskId}...\n")
+            val wt = worktreeManager.createWorktree(repoRoot, taskId, bootstrap)
+
+            val runningAfterWt = stateLock.withLock {
+                val latest = tasks[taskId]
+                if (latest == null || latest.state == TaskState.CANCELLED || disposed.get()) {
+                    null
+                } else {
+                    baseBranches[taskId] = wt.baseBranch
+                    val next = latest.copy(
+                        state = TaskState.RUNNING,
+                        branchName = wt.branchName,
+                        baseCommit = wt.baseCommit,
+                        worktreePath = wt.worktreePath,
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                    tasks[taskId] = next
+                    stateChanged.signalAll()
+                    next
+                }
+            } ?: return
+            notifyTasksChanged()
+
+            appendLog(taskId, "Starting ${agent.displayName} (${profile.modelId ?: "agent default"}) in ${wt.worktreePath}...\n")
+            val session = runner.startSession(
+                taskId = taskId,
+                agent = agent,
+                profile = profile,
+                worktreePath = wt.worktreePath,
+                approvalPolicy = approvalPolicy,
+                isIsolatedWorktree = bootstrap.enabled,
+                onLog = { chunk -> appendLog(taskId, chunk) },
+                onPermissionRequired = { perm -> awaitUserPermission(taskId, perm) },
+            )
+
+            val runningWithSession = stateLock.withLock {
+                val latest = tasks[taskId]
+                if (latest == null || latest.state == TaskState.CANCELLED || disposed.get()) {
+                    null
+                } else {
+                    sessions[taskId] = session
+                    val next = latest.copy(
+                        acpSessionId = session.sessionId,
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                    tasks[taskId] = next
+                    stateChanged.signalAll()
+                    next
+                }
+            }
+            if (runningWithSession == null) {
+                runCatching { session.close() }
+                return
+            }
+            notifyTasksChanged()
+
+            val promptText = buildExecutorTaskPrompt(runningWithSession)
+            val result = session.sendPrompt(promptText)
+            finishTurn(taskId, wt.worktreePath, runningAfterWt.baseCommit.ifBlank { wt.baseBranch }, result.assistantText)
+        } catch (e: Exception) {
+            markFailed(taskId, e)
+        } finally {
+            releaseWorkerSlot()
+        }
+    }
+
+    private fun executeRevisionTurn(
+        taskId: String,
+        feedback: String?,
+        profile: ExecutorProfile,
+        approvalPolicy: ApprovalPolicy,
+    ) {
+        if (!acquireWorkerSlot(taskId)) return
+        try {
+            val (current, existingSession) = stateLock.withLock {
+                val rec = tasks[taskId]
+                if (rec == null || rec.state == TaskState.CANCELLED || disposed.get()) {
+                    null to null
+                } else {
+                    val running = rec.copy(
+                        state = TaskState.RUNNING,
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                    tasks[taskId] = running
+                    stateChanged.signalAll()
+                    running to sessions[taskId]
+                }
+            }
+            if (current == null) return
+            notifyTasksChanged()
+
+            val session = existingSession ?: run {
+                val agent = agentResolver(current.agentId)
+                    ?: throw IllegalStateException("Agent '${current.agentId}' is no longer installed.")
+                val canonicalRoot = runCatching { repoRootProvider().toAbsolutePath().normalize() }.getOrNull()
+                val isIsolated = canonicalRoot != null && current.worktreePath.toAbsolutePath().normalize() != canonicalRoot
+                val respawned = runner.startSession(
+                    taskId = taskId,
+                    agent = agent,
+                    profile = profile.copy(agentId = agent.id, modelId = current.modelId),
+                    worktreePath = current.worktreePath,
+                    approvalPolicy = approvalPolicy,
+                    isIsolatedWorktree = isIsolated,
+                    onLog = { chunk -> appendLog(taskId, chunk) },
+                    onPermissionRequired = { perm -> awaitUserPermission(taskId, perm) },
+                )
+                val registered = stateLock.withLock {
+                    val latest = tasks[taskId]
+                    if (latest == null || latest.state == TaskState.CANCELLED || disposed.get()) {
+                        null
+                    } else {
+                        sessions[taskId] = respawned
+                        val next = latest.copy(
+                            acpSessionId = respawned.sessionId,
+                            updatedAtMs = System.currentTimeMillis(),
+                        )
+                        tasks[taskId] = next
+                        stateChanged.signalAll()
+                        next
+                    }
+                }
+                if (registered == null) {
+                    runCatching { respawned.close() }
+                    return
+                }
+                notifyTasksChanged()
+                respawned
+            }
+
+            val promptText = if (feedback != null) {
+                """
+                Review feedback for revision ${current.revision} of task "${current.title}":
+
+                $feedback
+
+                Apply every fix in this worktree, run verification checks, commit your changes on branch `${current.branchName}` if appropriate, and reply with a concise summary of what changed and what tests passed.
+                """.trimIndent()
+            } else {
+                buildExecutorTaskPrompt(current)
+            }
+
+            val result = session.sendPrompt(promptText)
+            finishTurn(taskId, current.worktreePath, current.baseCommit.ifBlank { getBaseBranch(taskId) }, result.assistantText)
+        } catch (e: Exception) {
+            markFailed(taskId, e)
+        } finally {
+            releaseWorkerSlot()
+        }
+    }
+
+    private fun finishTurn(taskId: String, worktreePath: Path, baseRef: String, assistantText: String) {
+        val git = if (Files.isDirectory(worktreePath)) {
+            runCatching { worktreeManager.gitSummary(worktreePath, baseRef) }.getOrNull()
+        } else {
+            null
+        }
+        val didComplete = stateLock.withLock {
+            val current = tasks[taskId]
+            if (current == null || current.state.isTerminal) {
+                false
+            } else {
+                tasks[taskId] = current.copy(
+                    state = TaskState.COMPLETED,
+                    lastCommitHash = git?.headCommit ?: current.lastCommitHash,
+                    filesChanged = git?.changedFiles.orEmpty(),
+                    changedFiles = git?.detailedFiles.orEmpty(),
+                    hasUncommittedChanges = git?.hasUncommittedChanges ?: false,
+                    summary = assistantText.ifBlank { "Executor finished turn." },
+                    pendingPermission = null,
+                    updatedAtMs = System.currentTimeMillis(),
+                )
+                stateChanged.signalAll()
+                true
+            }
+        }
+        if (didComplete) {
+            evictExcessIdleSessions()
+            persistLogAsync(taskId)
+            notifyTasksChanged()
+        }
+    }
+
+    private fun evictExcessIdleSessions() {
+        val toClose = mutableListOf<AcpExecutorSession>()
+        stateLock.withLock {
+            if (sessions.size <= configuredMaxParallel) return
+            val idleIds = tasks.values
+                .filter { it.state == TaskState.COMPLETED && sessions.containsKey(it.taskId) }
+                .sortedBy { it.updatedAtMs }
+                .map { it.taskId }
+            var excess = sessions.size - configuredMaxParallel
+            for (id in idleIds) {
+                if (excess <= 0) break
+                sessions.remove(id)?.let {
+                    toClose.add(it)
+                    excess--
+                }
+            }
+        }
+        for (s in toClose) {
+            runCatching { s.close() }
+        }
+    }
+
+    private fun isRateLimitOrAuthError(message: String?): Boolean {
+        val lower = message?.lowercase() ?: return false
+        return listOf("429", "rate limit", "too many requests", "quota", "403", "unauthorized", "suspended", "banned")
+            .any { lower.contains(it) }
+    }
+
+    private fun markFailed(taskId: String, err: Exception) {
+        val msg = err.message ?: err.javaClass.simpleName
+        val snapshotForGit = stateLock.withLock {
+            val current = tasks[taskId]
+            if (current == null || current.state.isTerminal) null else current
+        } ?: return
+
+        closeSession(taskId)
+
+        val git = if (!snapshotForGit.worktreeCleaned && Files.isDirectory(snapshotForGit.worktreePath)) {
+            val baseRef = snapshotForGit.baseCommit.ifBlank { getBaseBranch(taskId) }
+            runCatching { worktreeManager.gitSummary(snapshotForGit.worktreePath, baseRef) }.getOrNull()
+        } else {
+            null
+        }
+
+        var drainedFutures: List<CompletableFuture<String?>> = emptyList()
+        val didFail = stateLock.withLock {
+            val current = tasks[taskId]
+            if (current == null || current.state.isTerminal) {
+                false
+            } else {
+                tasks[taskId] = current.copy(
+                    state = TaskState.FAILED,
+                    errorMessage = msg,
+                    pendingPermission = null,
+                    lastCommitHash = git?.headCommit ?: current.lastCommitHash,
+                    filesChanged = git?.changedFiles ?: current.filesChanged,
+                    changedFiles = git?.detailedFiles ?: current.changedFiles,
+                    hasUncommittedChanges = git?.hasUncommittedChanges ?: current.hasUncommittedChanges,
+                    updatedAtMs = System.currentTimeMillis(),
+                )
+                drainedFutures = drainPermissionsLocked(taskId)
+                stateChanged.signalAll()
+                true
+            }
+        }
+        for (future in drainedFutures) {
+            future.complete(null)
+        }
+        if (didFail) {
+            appendLog(taskId, "\n[FAILED] $msg\n")
+            persistLogAsync(taskId)
+            notifyTasksChanged()
+        }
+    }
+
+    internal fun awaitUserPermission(taskId: String, perm: PendingPermission): String? {
+        val future = CompletableFuture<String?>()
+        val entry = perm to future
+
+        val entered = stateLock.withLock {
+            val current = tasks[taskId]
+            if (current == null || current.state.isTerminal || disposed.get()) {
+                null
+            } else {
+                val queue = permissionQueues.getOrPut(taskId) { ArrayDeque() }
+                queue.addLast(entry)
+                val headPerm = queue.first().first
+                val next = current.copy(
+                    state = TaskState.WAITING_INPUT,
+                    pendingPermission = headPerm,
+                    updatedAtMs = System.currentTimeMillis(),
+                )
+                tasks[taskId] = next
+                stateChanged.signalAll()
+                next
+            }
+        } ?: return null
+
+        notifyTasksChanged()
+        appendLog(taskId, "\n[APPROVAL REQUIRED] ${perm.title}\n")
+        persistLogAsync(taskId)
+
+        if (!entered.worktreeCleaned && Files.isDirectory(entered.worktreePath)) {
+            val baseRef = entered.baseCommit.ifBlank { getBaseBranch(taskId) }
+            val git = runCatching { worktreeManager.gitSummary(entered.worktreePath, baseRef) }.getOrNull()
+            if (git != null) {
+                val refreshed = stateLock.withLock {
+                    val current = tasks[taskId]
+                    if (current != null && current.state == TaskState.WAITING_INPUT) {
+                        tasks[taskId] = current.copy(
+                            lastCommitHash = git.headCommit ?: current.lastCommitHash,
+                            filesChanged = git.changedFiles,
+                            changedFiles = git.detailedFiles,
+                            hasUncommittedChanges = git.hasUncommittedChanges,
+                            updatedAtMs = System.currentTimeMillis(),
+                        )
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (refreshed) notifyTasksChanged()
+            }
+        }
+
+        return try {
+            future.get(permissionTimeoutMillis, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
+        } catch (_: Exception) {
+            null
+        } finally {
+            var changed = false
+            stateLock.withLock {
+                val queue = permissionQueues[taskId]
+                if (queue != null) {
+                    val removed = queue.removeAll { it.second === future }
+                    if (queue.isEmpty()) {
+                        permissionQueues.remove(taskId)
+                    }
+                    if (removed) {
+                        val current = tasks[taskId]
+                        if (current != null && current.state == TaskState.WAITING_INPUT) {
+                            val nextHead = queue.firstOrNull()?.first
+                            tasks[taskId] = if (nextHead != null) {
+                                current.copy(
+                                    pendingPermission = nextHead,
+                                    updatedAtMs = System.currentTimeMillis(),
+                                )
+                            } else {
+                                current.copy(
+                                    state = TaskState.RUNNING,
+                                    pendingPermission = null,
+                                    updatedAtMs = System.currentTimeMillis(),
+                                )
+                            }
+                            stateChanged.signalAll()
+                            changed = true
+                        }
+                    }
+                }
+            }
+            if (changed) notifyTasksChanged()
+        }
+    }
+
+    private fun buildExecutorTaskPrompt(task: TaskRecord): String = """
+        You are executing scoped task ${task.taskId}: "${task.title}" inside isolated Git worktree `${task.worktreePath}` on branch `${task.branchName}`.
+
+        Instructions:
+        ${task.instructions}
+
+        Rules:
+        - Stay inside this worktree and implement only the requested scope.
+        - Run the verification commands specified in the instructions.
+        - Commit your verified changes on branch `${task.branchName}` if working in a Git worktree.
+        - End your reply with a concise summary listing files changed and exact test results.
+    """.trimIndent()
+
+    private fun acquireWorkerSlot(taskId: String): Boolean {
+        stateLock.withLock {
+            while (activeWorkers >= configuredMaxParallel && !isCancelledLocked(taskId) && !disposed.get()) {
+                try {
+                    stateChanged.await()
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+            if (isCancelledLocked(taskId) || disposed.get()) {
+                return false
+            }
+            activeWorkers++
+            return true
+        }
+    }
+
+    private fun releaseWorkerSlot() {
+        stateLock.withLock {
+            if (activeWorkers > 0) {
+                activeWorkers--
+            }
+            stateChanged.signalAll()
+        }
+    }
+
+    private fun isCancelledLocked(taskId: String): Boolean {
+        val rec = tasks[taskId] ?: return true
+        return rec.state == TaskState.CANCELLED
+    }
+
+    private fun syncMaxParallel(desired: Int) {
+        val clamped = desired.coerceIn(1, MAX_PARALLEL_WORKERS)
+        stateLock.withLock {
+            if (clamped != configuredMaxParallel) {
+                configuredMaxParallel = clamped
+                stateChanged.signalAll()
+            }
+        }
+    }
+
+    private fun drainPermissionsLocked(taskId: String): List<CompletableFuture<String?>> {
+        val queue = permissionQueues.remove(taskId) ?: return emptyList()
+        val futures = queue.map { it.second }
+        queue.clear()
+        return futures
+    }
+
+    private fun requireTrustedProject() {
+        if (project != null && !TrustedProjects.isProjectTrusted(project)) {
+            throw SecurityException("Project is not trusted. Trust this project in PhpStorm before spawning Hub executors.")
+        }
+    }
+
+    private fun checkNotDisposed() {
+        check(!disposed.get()) { "HubCoordinatorService has been disposed." }
+    }
+
+    private fun submitWorkerTask(taskId: String, block: () -> Unit) {
+        try {
+            workerPool.submit(block)
+        } catch (_: RejectedExecutionException) {
+            stateLock.withLock {
+                val current = tasks[taskId]
+                if (current != null && !current.state.isTerminal) {
+                    tasks[taskId] = current.copy(
+                        state = TaskState.CANCELLED,
+                        pendingPermission = null,
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                    stateChanged.signalAll()
+                }
+            }
+        }
+    }
+
+    private fun loadPersistedHistory() {
+        val store = historyStore ?: return
+        val loaded = runCatching { store.loadTasks() }.getOrDefault(emptyList())
+        if (loaded.isEmpty()) return
+        var needsResave = false
+        for (task in loaded) {
+            var reconciled = task
+            if (reconciled.state == TaskState.QUEUED ||
+                reconciled.state == TaskState.RUNNING ||
+                reconciled.state == TaskState.WAITING_INPUT
+            ) {
+                reconciled = reconciled.copy(
+                    state = TaskState.FAILED,
+                    errorMessage = reconciled.errorMessage ?: "Interrupted by IDE restart",
+                    pendingPermission = null,
+                    acpSessionId = null,
+                )
+                needsResave = true
+            }
+            if (!reconciled.worktreeCleaned && !Files.isDirectory(reconciled.worktreePath)) {
+                reconciled = reconciled.copy(
+                    worktreeCleaned = true,
+                    hasUncommittedChanges = false,
+                )
+                needsResave = true
+            }
+            tasks[reconciled.taskId] = reconciled
+            restoredTaskIds.add(reconciled.taskId)
+        }
+        if (needsResave) {
+            persistTasksAsync(listTasks())
+        }
+    }
+
+    private fun persistTasksAsync(snapshot: List<TaskRecord>) {
+        val store = historyStore ?: return
+        if (disposed.get()) return
+        runCatching {
+            persistenceExecutor.execute {
+                runCatching { store.saveTasks(snapshot) }
+            }
+        }
+    }
+
+    private fun persistLogAsync(taskId: String) {
+        val store = historyStore ?: return
+        if (disposed.get()) return
+        val content = logs[taskId]?.let { synchronized(it) { it.toString() } } ?: return
+        if (content.isEmpty()) return
+        runCatching {
+            persistenceExecutor.execute {
+                runCatching { store.saveLog(taskId, content) }
+            }
+        }
+    }
+
+    private fun notifyTasksChanged() {
+        val snapshot = listTasks()
+        persistTasksAsync(snapshot)
+        for (l in listeners) {
+            runCatching { l.onTasksChanged(snapshot) }
+        }
+    }
+
+    private fun appendLog(taskId: String, chunk: String) {
+        val sb = logs.computeIfAbsent(taskId) {
+            val persisted = historyStore?.loadLog(taskId).orEmpty()
+            StringBuilder(persisted)
+        }
+        synchronized(sb) {
+            if (sb.length > 200_000) sb.delete(0, 100_000)
+            sb.append(chunk)
+        }
+        for (l in listeners) {
+            runCatching { l.onLogAppended(taskId, chunk) }
+        }
+    }
+
+    private fun closeSession(taskId: String) {
+        val session = stateLock.withLock { sessions.remove(taskId) }
+        session?.let { runCatching { it.close() } }
+    }
+
+    override fun dispose() {
+        if (!disposed.compareAndSet(false, true)) return
+
+        val allFutures = mutableListOf<CompletableFuture<String?>>()
+        var sessionsToClose: List<AcpExecutorSession> = emptyList()
+        stateLock.withLock {
+            for (queue in permissionQueues.values) {
+                for ((_, future) in queue) {
+                    allFutures.add(future)
+                }
+                queue.clear()
+            }
+            permissionQueues.clear()
+            sessionsToClose = sessions.values.toList()
+            sessions.clear()
+            stateChanged.signalAll()
+        }
+
+        for (future in allFutures) {
+            future.complete(null)
+        }
+
+        if (sessionsToClose.isNotEmpty()) {
+            val closeFutures = sessionsToClose.map { session ->
+                CompletableFuture.runAsync {
+                    runCatching { session.close() }
+                }
+            }
+            runCatching {
+                CompletableFuture.allOf(*closeFutures.toTypedArray()).get(5, TimeUnit.SECONDS)
+            }
+        }
+
+        workerPool.shutdownNow()
+
+        persistenceExecutor.shutdown()
+        runCatching { persistenceExecutor.awaitTermination(1, TimeUnit.SECONDS) }
+        historyStore?.let { store ->
+            for ((taskId, sb) in logs) {
+                val text = synchronized(sb) { sb.toString() }
+                if (text.isNotEmpty()) {
+                    runCatching { store.saveLog(taskId, text) }
+                }
+            }
+            runCatching { store.saveTasks(listTasks()) }
+        }
+    }
+
+    companion object {
+        private const val MAX_PARALLEL_WORKERS = 3
+        private const val MAX_ACTIVE_TASKS = 8
+        private const val MAX_REVISIONS_PER_TASK = 5
+        private const val MAX_DISPATCHES_PER_SESSION = 15
+        private const val MAX_TITLE_LENGTH = 500
+        private const val MAX_SESSION_TITLE_LENGTH = 120
+        private const val MAX_INSTRUCTIONS_LENGTH = 50_000
+        private const val MAX_FEEDBACK_LENGTH = 50_000
+
+        fun getInstance(project: Project): HubCoordinatorService = project.service()
+    }
+}

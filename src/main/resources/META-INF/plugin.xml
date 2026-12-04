@@ -1,0 +1,83 @@
+<idea-plugin>
+    <id>dev.zaher.hub</id>
+    <name>Hub (Orchestrator &amp; Executors)</name>
+    <vendor email="zaher@zaher.dev">Zaher Ghaibeh</vendor>
+    <description><![CDATA[
+        <p>Run PhpStorm's native AI Chat as an orchestrator that delegates scoped coding tasks to background ACP executor agents in isolated Git worktrees.</p>
+
+        <h3>How It Works</h3>
+        <p>You keep a single orchestrator session in PhpStorm's native AI Chat. Hub registers a compact 6-tool MCP toolset (<code>hub_status</code>, <code>hub_dispatch_task</code>, <code>hub_await_reports</code>, <code>hub_request_changes</code>, <code>hub_approve_task</code>, <code>hub_finish_session</code>) on PhpStorm's bundled MCP server so the orchestrator can dispatch parallel subtasks, wait for results, request revisions, and approve completed branches without opening extra chat tabs.</p>
+
+        <h3>Key Capabilities</h3>
+        <ul>
+            <li><b>ACP agent discovery:</b> Scans installed ACP agents on disk and supports an optional custom ACP command fallback.</li>
+            <li><b>Per-agent model and reasoning selection:</b> Probes live ACP <code>configOptions</code> to configure model, mode, and thought level, with global IDE defaults and optional per-project overrides.</li>
+            <li><b>Isolated Git worktrees with PHP bootstrapping:</b> Creates a dedicated Git worktree and branch per task, excludes <code>.hub-worktrees/</code> from indexing, clones gitignored PHP paths (such as <code>vendor</code>, <code>.env</code>, and <code>.env.testing</code>) using APFS clonefile on macOS, and runs an optional post-create command.</li>
+            <li><b>Hub Executors tool window:</b> Monitor streaming task output, approve or deny prompted actions, inspect changes in PhpStorm's native side-by-side diff viewer, retry or cancel tasks, merge verified branches, and clean worktrees or orphaned directories.</li>
+        </ul>
+
+        <h3>Quick Start</h3>
+        <ul>
+            <li>Open <b>Settings | Tools | Hub</b>, select a default ACP executor agent, click <b>Refresh Models</b>, and pick your executor model, mode, and thought level.</li>
+            <li>Click <b>Install $phub Skill (Project)</b> or <b>Install $phub Skill (Global)</b> to install the bundled orchestrator skill (triggers on <code>$phub</code>, or <code>$orch</code> when Hub MCP tools are available).</li>
+            <li>Ensure <b>Pass IntelliJ MCP server</b> is enabled under <b>Settings | Tools | AI Assistant | Agents</b>.</li>
+            <li>Start a session in PhpStorm's native AI Chat with <code>$phub &lt;goal&gt;</code> and supervise executors from the <b>Hub Executors</b> tool window.</li>
+        </ul>
+
+        <h3>Requirements</h3>
+        <ul>
+            <li>PhpStorm 2026.3 or newer (<code>263.*</code>)</li>
+            <li>Bundled <b>Git4Idea</b> and <b>MCP Server</b> plugins</li>
+            <li>A trusted Git project with at least one commit</li>
+            <li>At least one externally authenticated ACP agent installed (or a custom ACP command configured)</li>
+        </ul>
+    ]]></description>
+
+    <change-notes><![CDATA[
+        <h3>0.1.2</h3>
+        <ul>
+            <li>Added persistent per-project task and executor log history across PhpStorm restarts, reconciling existing worktrees automatically.</li>
+            <li>Added a search bar and collapsible <code>sessionTitle</code> chat grouping to the <b>Hub Executors</b> task list (with optional <code>sessionTitle</code> on <code>hub_dispatch_task</code>).</li>
+            <li>Added a setting in <b>Settings | Tools | Hub</b> and a synced <b>Force clean</b> checkbox in <b>Hub Executors</b> to force-delete worktrees with unmerged changes without confirmation.</li>
+            <li>Expanded plugin Overview, What's New release notes, and vendor metadata for the PhpStorm Plugins UI.</li>
+        </ul>
+
+        <h3>0.1.1</h3>
+        <ul>
+            <li>Wrapped executor response logs, task metadata, and permission prompts in the <b>Hub Executors</b> panel to fix layout overflow and horizontal clipping.</li>
+        </ul>
+
+        <h3>0.1.0</h3>
+        <ul>
+            <li>Initial release for PhpStorm 2026.3 (<code>263.*</code>).</li>
+            <li>Added automatic installed ACP agent discovery and live ACP <code>configOptions</code> probing for model, mode, and thought level selection.</li>
+            <li>Registered the 6-tool Hub MCP toolset on PhpStorm's bundled MCP server.</li>
+            <li>Added isolated Git worktree management with automatic <code>.hub-worktrees/</code> index exclusion and APFS clonefile bootstrapping for gitignored PHP paths.</li>
+            <li>Added the <b>Hub Executors</b> tool window with live logs, approval prompts, native diff viewer, retry/cancel, branch merge, and worktree cleanup.</li>
+            <li>Added <b>Settings | Tools | Hub</b> with IDE defaults, per-project overrides, approval policies, and a one-click <code>$phub</code> / <code>$orch</code> skill installer.</li>
+        </ul>
+    ]]></change-notes>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>Git4Idea</depends>
+    <depends>com.intellij.mcpServer</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <projectConfigurable
+                id="dev.zaher.hub.settings"
+                parentId="tools"
+                displayName="Hub"
+                instance="dev.zaher.hub.settings.HubConfigurable"/>
+
+        <directoryIndexExcludePolicy
+                implementation="dev.zaher.hub.git.HubDirectoryExcludePolicy"/>
+
+        <mcpServer.mcpToolset
+                implementation="dev.zaher.hub.mcp.HubMcpToolset"/>
+
+        <toolWindow
+                id="Hub Executors"
+                anchor="bottom"
+                factoryClass="dev.zaher.hub.ui.HubToolWindowFactory"/>
+    </extensions>
+</idea-plugin>

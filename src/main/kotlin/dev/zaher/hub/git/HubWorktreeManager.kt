@@ -1,0 +1,783 @@
+package dev.zaher.hub.git
+
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.vfs.VirtualFileManager
+import com.intellij.util.concurrency.AppExecutorUtil
+import dev.zaher.hub.domain.ChangedFile
+import dev.zaher.hub.domain.HubRuntimeUtil
+import dev.zaher.hub.domain.WorktreeBootstrapConfig
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+data class CreatedWorktree(
+    val taskId: String,
+    val branchName: String,
+    val baseBranch: String,
+    val worktreePath: Path,
+    val baseCommit: String = "HEAD",
+)
+
+data class WorktreeGitSummary(
+    val headCommit: String?,
+    val changedFiles: List<String>,
+    val detailedFiles: List<ChangedFile> = emptyList(),
+    val hasUncommittedChanges: Boolean = false,
+)
+
+data class OrphanedWorktree(
+    val taskId: String,
+    val branchName: String,
+    val worktreePath: Path,
+)
+
+class HubWorktreeManager(
+    private val notifyVfs: Boolean = true,
+) {
+    fun createWorktree(
+        repoRoot: Path,
+        taskId: String,
+        bootstrap: WorktreeBootstrapConfig,
+    ): CreatedWorktree {
+        val canonicalRoot = repoRoot.toAbsolutePath().normalize()
+        val gitInfo = resolveGitLayout(canonicalRoot)
+        val fastHead = readHeadFast(gitInfo)
+
+        if (!bootstrap.enabled) {
+            val baseBranch = fastHead?.first
+                ?: if (gitInfo != null) {
+                    runGit(canonicalRoot, listOf("rev-parse", "--abbrev-ref", "HEAD")).orEmpty().ifBlank { "HEAD" }
+                } else {
+                    "HEAD"
+                }
+            val baseCommit = fastHead?.second
+                ?: if (gitInfo != null) {
+                    runGit(canonicalRoot, listOf("rev-parse", "--verify", "HEAD")).orEmpty().ifBlank { "HEAD" }
+                } else {
+                    "HEAD"
+                }
+            return CreatedWorktree(
+                taskId = taskId,
+                branchName = baseBranch,
+                baseBranch = baseBranch,
+                worktreePath = canonicalRoot,
+                baseCommit = baseCommit,
+            )
+        }
+
+        if (gitInfo == null) {
+            throw IllegalStateException(
+                "Cannot create isolated worktree: '$canonicalRoot' is not a Git repository. Initialize Git with at least one commit or disable worktree isolation.",
+            )
+        }
+
+        val baseCommit = fastHead?.second
+            ?: runGit(canonicalRoot, listOf("rev-parse", "--verify", "HEAD"))
+            ?: throw IllegalStateException(
+                "Cannot create isolated worktree: Git repository at '$canonicalRoot' has no commits yet (HEAD does not resolve). Create an initial commit first.",
+            )
+
+        require(isValidTaskId(taskId)) {
+            "Invalid taskId '$taskId': must match ${SAFE_TASK_ID_REGEX.pattern} and not be '.' or '..' or start with '-'."
+        }
+
+        val baseBranch = fastHead?.first
+            ?: runGit(canonicalRoot, listOf("rev-parse", "--abbrev-ref", "HEAD")).orEmpty().ifBlank { "HEAD" }
+
+        ensureExcludeEntry(canonicalRoot, gitInfo)
+
+        val worktreesDir = canonicalRoot.resolve(WORKTREES_DIR_NAME)
+        if (Files.isSymbolicLink(worktreesDir)) {
+            throw IllegalStateException("Refusing to create worktree inside symlinked directory: $worktreesDir")
+        }
+        Files.createDirectories(worktreesDir)
+
+        val branchName = "hub/$taskId"
+        val worktreePath = worktreesDir.resolve(taskId)
+        if (Files.exists(worktreePath, LinkOption.NOFOLLOW_LINKS)) {
+            removeWorktree(canonicalRoot, worktreePath, branchName, deleteBranch = true, forceDeleteBranch = true)
+        }
+
+        try {
+            val addRes = execProcess(
+                command = listOf(
+                    "git", "-C", canonicalRoot.toString(),
+                    "worktree", "add", "-B", branchName, "--", worktreePath.toString(), "HEAD",
+                ),
+                cwd = canonicalRoot,
+                timeoutSeconds = 60,
+            )
+            if (addRes.exitCode != 0) {
+                throw IllegalStateException("git worktree add failed: ${addRes.stderr.ifBlank { addRes.stdout }}")
+            }
+
+            writeMarker(worktreePath, taskId, branchName)
+            bootstrapIgnoredPaths(canonicalRoot, worktreePath, bootstrap)
+        } catch (t: Throwable) {
+            runCatching {
+                removeWorktree(
+                    repoRoot = canonicalRoot,
+                    worktreePath = worktreePath,
+                    branchName = branchName,
+                    deleteBranch = true,
+                    forceDeleteBranch = true,
+                )
+            }
+            throw t
+        }
+
+        refreshVfs()
+
+        return CreatedWorktree(
+            taskId = taskId,
+            branchName = branchName,
+            baseBranch = baseBranch,
+            worktreePath = worktreePath,
+            baseCommit = baseCommit,
+        )
+    }
+
+    fun gitSummary(worktreePath: Path, baseRef: String = "HEAD"): WorktreeGitSummary {
+        val canonicalWt = worktreePath.toAbsolutePath().normalize()
+        val fastHead = resolveGitLayout(canonicalWt)?.let { readHeadFast(it)?.second }
+        val executor = ioExecutor()
+
+        val statusFuture = CompletableFuture.supplyAsync({
+            runGit(canonicalWt, listOf("-c", "core.quotepath=false", "status", "--porcelain", "-uall"))
+        }, executor)
+
+        val diffFuture = if (baseRef.isNotBlank() && baseRef != "HEAD") {
+            CompletableFuture.supplyAsync({
+                runGit(
+                    canonicalWt,
+                    listOf("-c", "core.quotepath=false", "diff", "--name-status", "-M", "--end-of-options", "$baseRef...HEAD"),
+                )
+            }, executor)
+        } else {
+            CompletableFuture.completedFuture(null)
+        }
+
+        val headFuture = if (fastHead != null) {
+            CompletableFuture.completedFuture(fastHead)
+        } else {
+            CompletableFuture.supplyAsync({
+                runGit(canonicalWt, listOf("rev-parse", "--short", "HEAD"))
+            }, executor)
+        }
+
+        val byPath = LinkedHashMap<String, ChangedFile>()
+
+        parseDiffNameStatus(diffFuture.join()).forEach { file ->
+            byPath[file.path] = file
+        }
+
+        val statusFiles = parseStatusPorcelain(statusFuture.join())
+        val hasUncommitted = statusFiles.isNotEmpty()
+        statusFiles.forEach { file ->
+            val existing = byPath[file.path]
+            byPath[file.path] = if (existing != null) {
+                existing.copy(
+                    oldPath = file.oldPath ?: existing.oldPath,
+                    isUntracked = existing.isUntracked && file.isUntracked,
+                )
+            } else {
+                file
+            }
+        }
+
+        val detailed = byPath.values.toList()
+        return WorktreeGitSummary(
+            headCommit = headFuture.join(),
+            changedFiles = detailed.map { it.path },
+            detailedFiles = detailed,
+            hasUncommittedChanges = hasUncommitted,
+        )
+    }
+
+    fun removeWorktree(
+        repoRoot: Path,
+        worktreePath: Path,
+        branchName: String? = null,
+        deleteBranch: Boolean = true,
+        forceDeleteBranch: Boolean = true,
+    ) {
+        val canonicalRoot = repoRoot.toAbsolutePath().normalize()
+        val worktreesDir = canonicalRoot.resolve(WORKTREES_DIR_NAME)
+        val canonicalWt = worktreePath.toAbsolutePath().normalize()
+        if (canonicalWt == canonicalRoot) return
+        if (Files.isSymbolicLink(worktreesDir) || Files.isSymbolicLink(worktreePath) || Files.isSymbolicLink(canonicalWt)) {
+            return
+        }
+
+        val safeWt: Path? = if (Files.exists(worktreesDir, LinkOption.NOFOLLOW_LINKS)) {
+            if (!Files.isDirectory(worktreesDir, LinkOption.NOFOLLOW_LINKS)) return
+            val realWorktreesDir = runCatching { worktreesDir.toRealPath() }.getOrNull() ?: return
+            val wtParent = canonicalWt.parent ?: return
+            val realWtParent = if (Files.exists(wtParent, LinkOption.NOFOLLOW_LINKS)) {
+                if (Files.isSymbolicLink(wtParent)) return
+                runCatching { wtParent.toRealPath() }.getOrNull() ?: return
+            } else {
+                return
+            }
+            if (realWtParent != realWorktreesDir) return
+            val fileName = canonicalWt.fileName ?: return
+            val candidate = realWorktreesDir.resolve(fileName)
+            if (Files.isSymbolicLink(candidate)) return
+            if (candidate.toAbsolutePath().normalize().parent != realWorktreesDir) return
+            candidate
+        } else {
+            if (canonicalWt.parent != worktreesDir) return
+            null
+        }
+
+        if (safeWt != null) {
+            execProcess(
+                command = listOf(
+                    "git", "-C", canonicalRoot.toString(),
+                    "worktree", "remove", "--force", "--", safeWt.toString(),
+                ),
+                cwd = canonicalRoot,
+                timeoutSeconds = 30,
+            )
+            if (Files.exists(safeWt, LinkOption.NOFOLLOW_LINKS)) {
+                runCatching { deleteRecursivelyNoFollow(safeWt) }
+            }
+        }
+
+        execProcess(
+            command = listOf("git", "-C", canonicalRoot.toString(), "worktree", "prune"),
+            cwd = canonicalRoot,
+            timeoutSeconds = 15,
+        )
+        if (deleteBranch && !branchName.isNullOrBlank() && isSafeHubBranch(branchName)) {
+            val deleteFlag = if (forceDeleteBranch) "-D" else "-d"
+            execProcess(
+                command = listOf("git", "-C", canonicalRoot.toString(), "branch", deleteFlag, "--", branchName),
+                cwd = canonicalRoot,
+                timeoutSeconds = 15,
+            )
+        }
+        refreshVfs()
+    }
+
+    fun hasUnmergedCommits(repoRoot: Path, branchName: String): Boolean {
+        if (!isSafeRefName(branchName)) return false
+        val canonicalRoot = repoRoot.toAbsolutePath().normalize()
+        val countStr = runGit(
+            canonicalRoot,
+            listOf("rev-list", "--count", "--end-of-options", "HEAD..$branchName"),
+        ) ?: return false
+        return (countStr.trim().toIntOrNull() ?: 0) > 0
+    }
+
+    fun mergeBranch(repoRoot: Path, branchName: String): Pair<Boolean, String> {
+        if (!isSafeHubBranch(branchName)) {
+            return false to "Refusing to merge invalid or non-hub branch: '$branchName'"
+        }
+        val canonicalRoot = repoRoot.toAbsolutePath().normalize()
+        val res = execProcess(
+            command = listOf(
+                "git", "-C", canonicalRoot.toString(),
+                "merge", "--no-ff", "--no-edit", "--", branchName,
+            ),
+            cwd = canonicalRoot,
+            timeoutSeconds = 60,
+        )
+        return if (res.exitCode == 0) {
+            refreshVfs()
+            true to res.stdout.trim().ifEmpty { "Merged $branchName into current branch." }
+        } else {
+            val err = res.stderr.ifBlank { res.stdout }.trim()
+            false to err.ifEmpty { "git merge failed with exit code ${res.exitCode}" }
+        }
+    }
+
+    fun findOrphanedWorktrees(repoRoot: Path, activeTaskIds: Set<String> = emptySet()): List<OrphanedWorktree> {
+        val dir = repoRoot.toAbsolutePath().normalize().resolve(WORKTREES_DIR_NAME)
+        if (Files.isSymbolicLink(dir) || !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) return emptyList()
+        return Files.list(dir).use { stream ->
+            stream.filter { Files.isDirectory(it, LinkOption.NOFOLLOW_LINKS) }
+                .toList()
+                .mapNotNull { wtDir ->
+                    val marker = wtDir.resolve(MARKER_FILE_NAME)
+                    if (Files.isSymbolicLink(marker) || !Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)) {
+                        return@mapNotNull null
+                    }
+                    val taskId = wtDir.fileName?.toString() ?: return@mapNotNull null
+                    if (!isValidTaskId(taskId)) return@mapNotNull null
+                    if (taskId in activeTaskIds) return@mapNotNull null
+                    OrphanedWorktree(
+                        taskId = taskId,
+                        branchName = "hub/$taskId",
+                        worktreePath = wtDir,
+                    )
+                }
+        }
+    }
+
+    internal fun bootstrapIgnoredPaths(
+        repoRoot: Path,
+        worktreePath: Path,
+        bootstrap: WorktreeBootstrapConfig,
+    ) {
+        val osName = System.getProperty("os.name").orEmpty()
+        val isMac = osName.contains("mac", ignoreCase = true)
+        val isWindows = osName.contains("win", ignoreCase = true)
+        val realRepoRoot = repoRoot.toRealPath()
+        val realWorktreePath = worktreePath.toRealPath()
+
+        val pairs = bootstrap.pathsToClone.mapNotNull { rel ->
+            val clean = rel.trim().removePrefix("/")
+            if (clean.isEmpty() || clean.contains("..") || clean.startsWith("\\")) return@mapNotNull null
+            val relPath = runCatching { Path.of(clean) }.getOrNull() ?: return@mapNotNull null
+            if (relPath.isAbsolute) return@mapNotNull null
+
+            val src = repoRoot.resolve(relPath).normalize()
+            val dst = worktreePath.resolve(relPath).normalize()
+            if (!src.startsWith(repoRoot) || !dst.startsWith(worktreePath)) return@mapNotNull null
+            if (!Files.exists(src, LinkOption.NOFOLLOW_LINKS) || Files.exists(dst, LinkOption.NOFOLLOW_LINKS)) {
+                return@mapNotNull null
+            }
+            if (Files.isSymbolicLink(src)) return@mapNotNull null
+
+            val realSrc = runCatching { src.toRealPath() }.getOrNull() ?: return@mapNotNull null
+            if (!realSrc.startsWith(realRepoRoot) || realSrc == realRepoRoot) return@mapNotNull null
+            val normalizedDst = realWorktreePath.resolve(relPath).normalize()
+            if (!normalizedDst.startsWith(realWorktreePath) || normalizedDst == realWorktreePath) {
+                return@mapNotNull null
+            }
+            realSrc to normalizedDst
+        }
+
+        if (pairs.size == 1) {
+            cloneSinglePath(pairs[0].first, pairs[0].second, worktreePath, isMac)
+        } else if (pairs.size > 1) {
+            val executor = ioExecutor()
+            val futures = pairs.map { (src, dst) ->
+                CompletableFuture.runAsync({ cloneSinglePath(src, dst, worktreePath, isMac) }, executor)
+            }
+            try {
+                CompletableFuture.allOf(*futures.toTypedArray()).join()
+            } catch (e: CompletionException) {
+                when (val cause = e.cause) {
+                    is RuntimeException -> throw cause
+                    is Error -> throw cause
+                    null -> throw e
+                    else -> throw IllegalStateException("Worktree bootstrap failed: ${cause.message}", cause)
+                }
+            }
+        }
+
+        val postCmd = bootstrap.customPostCreateCommand?.trim()
+        if (!postCmd.isNullOrEmpty()) {
+            val command = if (isWindows) {
+                listOf("cmd.exe", "/c", postCmd)
+            } else {
+                listOf("/bin/sh", "-c", postCmd)
+            }
+            val res = execProcess(
+                command = command,
+                cwd = worktreePath,
+                timeoutSeconds = 300,
+            )
+            if (res.exitCode != 0) {
+                throw IllegalStateException("Worktree post-create command failed: ${res.stderr.ifBlank { res.stdout }}")
+            }
+        }
+    }
+
+    private fun cloneSinglePath(src: Path, dst: Path, worktreePath: Path, isMac: Boolean) {
+        dst.parent?.let { Files.createDirectories(it) }
+
+        val cloned = if (isMac) {
+            val res = execProcess(
+                command = listOf("cp", "-cR", src.toString(), dst.toString()),
+                cwd = worktreePath,
+                timeoutSeconds = 60,
+            )
+            if (res.exitCode == 0) {
+                true
+            } else {
+                if (Files.exists(dst, LinkOption.NOFOLLOW_LINKS)) {
+                    runCatching { deleteRecursivelyNoFollow(dst) }
+                }
+                false
+            }
+        } else {
+            false
+        }
+
+        if (!cloned) {
+            // Never fall back to a writable symlink pointing into the main checkout; always copy with NOFOLLOW_LINKS
+            if (Files.isRegularFile(src, LinkOption.NOFOLLOW_LINKS)) {
+                Files.copy(src, dst, StandardCopyOption.REPLACE_EXISTING, LinkOption.NOFOLLOW_LINKS)
+            } else if (Files.isDirectory(src, LinkOption.NOFOLLOW_LINKS)) {
+                copyDirectoryFallback(src, dst)
+            }
+        }
+    }
+
+    private fun copyDirectoryFallback(src: Path, dst: Path) {
+        Files.walkFileTree(
+            src,
+            object : SimpleFileVisitor<Path>() {
+                override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (Files.isSymbolicLink(dir)) return FileVisitResult.SKIP_SUBTREE
+                    val target = dst.resolve(src.relativize(dir))
+                    Files.createDirectories(target)
+                    return FileVisitResult.CONTINUE
+                }
+
+                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (Files.isSymbolicLink(file) || attrs.isSymbolicLink) return FileVisitResult.CONTINUE
+                    if (attrs.isRegularFile) {
+                        val target = dst.resolve(src.relativize(file))
+                        target.parent?.let { Files.createDirectories(it) }
+                        Files.copy(file, target, StandardCopyOption.REPLACE_EXISTING, LinkOption.NOFOLLOW_LINKS)
+                    }
+                    return FileVisitResult.CONTINUE
+                }
+            },
+        )
+    }
+
+    internal fun deleteRecursivelyNoFollow(path: Path) {
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return
+        if (Files.isSymbolicLink(path) || !Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+            Files.deleteIfExists(path)
+            return
+        }
+        Files.walkFileTree(
+            path,
+            object : SimpleFileVisitor<Path>() {
+                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    Files.deleteIfExists(file)
+                    return FileVisitResult.CONTINUE
+                }
+
+                override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult {
+                    Files.deleteIfExists(file)
+                    return FileVisitResult.CONTINUE
+                }
+
+                override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
+                    Files.deleteIfExists(dir)
+                    return FileVisitResult.CONTINUE
+                }
+            },
+        )
+    }
+
+    private fun ensureExcludeEntry(repoRoot: Path, gitInfo: GitLayout?) {
+        val commonDir = gitInfo?.commonDir
+            ?: runGit(repoRoot, listOf("rev-parse", "--git-common-dir"))?.let { repoRoot.resolve(it).normalize() }
+            ?: return
+        val excludeFile = commonDir.resolve("info/exclude")
+        synchronized(EXCLUDE_LOCK) {
+            Files.createDirectories(excludeFile.parent)
+            val existing = if (Files.isRegularFile(excludeFile)) Files.readString(excludeFile) else ""
+            val lines = existing.lines().map { it.trim() }
+            val needed = listOf("$WORKTREES_DIR_NAME/", MARKER_FILE_NAME)
+            val missing = needed.filter { it !in lines }
+            if (missing.isNotEmpty()) {
+                val prefix = if (existing.isEmpty() || existing.endsWith("\n")) "" else "\n"
+                val toAppend = prefix + missing.joinToString("\n") + "\n"
+                Files.writeString(
+                    excludeFile,
+                    toAppend,
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.APPEND,
+                )
+            }
+        }
+    }
+
+    private data class GitLayout(val gitDir: Path, val commonDir: Path)
+
+    private fun resolveGitLayout(dir: Path): GitLayout? {
+        val dotGit = dir.resolve(".git")
+        if (Files.isDirectory(dotGit)) {
+            return GitLayout(dotGit, dotGit)
+        }
+        if (Files.isRegularFile(dotGit)) {
+            val raw = runCatching { Files.readString(dotGit) }.getOrNull() ?: return null
+            val match = GITDIR_REGEX.find(raw) ?: return null
+            val gitDir = dir.resolve(match.groupValues[1].trim()).normalize()
+            val commonFile = gitDir.resolve("commondir")
+            val commonDir = if (Files.isRegularFile(commonFile)) {
+                gitDir.resolve(Files.readString(commonFile).trim()).normalize()
+            } else {
+                gitDir
+            }
+            return GitLayout(gitDir, commonDir)
+        }
+        return null
+    }
+
+    private fun readHeadFast(layout: GitLayout?): Pair<String, String?>? {
+        if (layout == null) return null
+        val headFile = layout.gitDir.resolve("HEAD")
+        if (!Files.isRegularFile(headFile)) return null
+        val raw = runCatching { Files.readString(headFile).trim() }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return null
+        if (raw.startsWith("ref:")) {
+            val ref = raw.removePrefix("ref:").trim()
+            if (ref.isBlank() || ref.startsWith("-")) return null
+            val branch = ref.removePrefix("refs/heads/")
+            if (branch.isBlank() || branch.startsWith("-")) return null
+            val normalizedCommon = layout.commonDir.normalize()
+            val looseRef = normalizedCommon.resolve(ref).normalize()
+            val shortSha = if (looseRef.startsWith(normalizedCommon) && Files.isRegularFile(looseRef)) {
+                runCatching {
+                    val content = Files.readString(looseRef).trim()
+                    if (COMMIT_SHA_REGEX.matches(content)) content.take(7) else null
+                }.getOrNull()
+            } else {
+                null
+            }
+            return branch to shortSha
+        }
+        if (!COMMIT_SHA_REGEX.matches(raw)) return null
+        return "HEAD" to raw.take(7)
+    }
+
+    private fun parseDiffNameStatus(output: String?): List<ChangedFile> {
+        if (output.isNullOrBlank()) return emptyList()
+        return output.lines().mapNotNull { rawLine ->
+            val line = rawLine.trimEnd('\r')
+            if (line.isBlank()) return@mapNotNull null
+            val parts = line.split('\t')
+            if (parts.size < 2) return@mapNotNull null
+            val status = parts[0].trim()
+            val isRenameOrCopy = status.startsWith("R") || status.startsWith("C")
+            if (isRenameOrCopy && parts.size >= 3) {
+                val oldPath = unquotePorcelainPath(parts[1])
+                val newPath = unquotePorcelainPath(parts[2])
+                if (newPath.isEmpty() || newPath == MARKER_FILE_NAME) return@mapNotNull null
+                ChangedFile(path = newPath, oldPath = oldPath.ifEmpty { null }, isUntracked = false)
+            } else {
+                val path = unquotePorcelainPath(parts[1])
+                if (path.isEmpty() || path == MARKER_FILE_NAME) return@mapNotNull null
+                ChangedFile(path = path, oldPath = null, isUntracked = false)
+            }
+        }
+    }
+
+    private fun parseStatusPorcelain(output: String?): List<ChangedFile> {
+        if (output.isNullOrBlank()) return emptyList()
+        return output.lines().mapNotNull { rawLine ->
+            val line = rawLine.trimEnd('\r')
+            if (line.length < 4) return@mapNotNull null
+            val xy = line.substring(0, 2)
+            val rest = line.substring(3)
+            val isUntracked = xy == "??"
+            val isRenameOrCopy = 'R' in xy || 'C' in xy
+            val (path, oldPath) = if (isRenameOrCopy) {
+                val pair = splitPorcelainRename(rest)
+                if (pair != null) {
+                    pair.second to pair.first.ifEmpty { null }
+                } else {
+                    unquotePorcelainPath(rest) to null
+                }
+            } else {
+                unquotePorcelainPath(rest) to null
+            }
+            if (path.isEmpty() || path == MARKER_FILE_NAME) return@mapNotNull null
+            ChangedFile(path = path, oldPath = oldPath, isUntracked = isUntracked)
+        }
+    }
+
+    private fun splitPorcelainRename(raw: String): Pair<String, String>? {
+        var inQuotes = false
+        var escaped = false
+        var i = 0
+        while (i <= raw.length - 4) {
+            val c = raw[i]
+            if (escaped) {
+                escaped = false
+                i++
+                continue
+            }
+            if (inQuotes) {
+                if (c == '\\') escaped = true else if (c == '"') inQuotes = false
+                i++
+                continue
+            }
+            if (c == '"') {
+                inQuotes = true
+                i++
+                continue
+            }
+            if (raw.startsWith(" -> ", i)) {
+                val oldPath = unquotePorcelainPath(raw.substring(0, i))
+                val newPath = unquotePorcelainPath(raw.substring(i + 4))
+                return oldPath to newPath
+            }
+            i++
+        }
+        return null
+    }
+
+    private fun unquotePorcelainPath(raw: String): String {
+        if (raw.length < 2 || raw.first() != '"' || raw.last() != '"') return raw
+        val inner = raw.substring(1, raw.length - 1)
+        val sb = StringBuilder(inner.length)
+        var i = 0
+        while (i < inner.length) {
+            val c = inner[i]
+            if (c == '\\' && i + 1 < inner.length) {
+                when (inner[i + 1]) {
+                    '"' -> { sb.append('"'); i += 2 }
+                    '\\' -> { sb.append('\\'); i += 2 }
+                    't' -> { sb.append('\t'); i += 2 }
+                    'n' -> { sb.append('\n'); i += 2 }
+                    'r' -> { sb.append('\r'); i += 2 }
+                    else -> { sb.append(c); i += 1 }
+                }
+            } else {
+                sb.append(c)
+                i += 1
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun writeMarker(worktreePath: Path, taskId: String, branchName: String) {
+        val payload = buildJsonObject {
+            put("taskId", taskId)
+            put("branchName", branchName)
+            put("createdAtMs", System.currentTimeMillis())
+        }
+        Files.writeString(worktreePath.resolve(MARKER_FILE_NAME), payload.toString())
+    }
+
+    private fun runGit(cwd: Path, args: List<String>): String? {
+        val res = execProcess(listOf("git", "-C", cwd.toString()) + args, cwd, timeoutSeconds = 20)
+        return if (res.exitCode == 0) res.stdout.trimEnd('\r', '\n').ifEmpty { null } else null
+    }
+
+    private fun refreshVfs() {
+        if (!notifyVfs) return
+        runCatching { VirtualFileManager.getInstance().asyncRefresh(null) }
+    }
+
+    private fun ioExecutor(): ExecutorService {
+        if (runCatching { ApplicationManager.getApplication() }.getOrNull() != null) {
+            runCatching { AppExecutorUtil.getAppExecutorService() }.getOrNull()?.let { return it }
+        }
+        return FALLBACK_IO_POOL
+    }
+
+    private fun drainStreamAsync(stream: InputStream): CompletableFuture<String> {
+        val future = CompletableFuture<String>()
+        val thread = Thread({
+            try {
+                future.complete(stream.bufferedReader().use { it.readText() })
+            } catch (t: Throwable) {
+                future.completeExceptionally(t)
+            }
+        }, "hub-worktree-stream")
+        thread.isDaemon = true
+        thread.start()
+        return future
+    }
+
+    internal data class ProcessResult(val exitCode: Int, val stdout: String, val stderr: String)
+
+    // Drains stdout and stderr concurrently so large stderr output cannot deadlock and timeout always fires
+    internal fun execProcess(command: List<String>, cwd: Path, timeoutSeconds: Long): ProcessResult {
+        val pb = ProcessBuilder(command).directory(File(cwd.toString()))
+        val env = pb.environment()
+        runCatching {
+            HubRuntimeUtil.loginEnvironment().forEach { (k, v) -> env[k] = v }
+        }
+        val proc = pb.start()
+        val stdoutFuture = drainStreamAsync(proc.inputStream)
+        val stderrFuture = drainStreamAsync(proc.errorStream)
+
+        val finished = try {
+            proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+        } catch (e: InterruptedException) {
+            HubRuntimeUtil.terminateProcessTree(proc)
+            Thread.currentThread().interrupt()
+            throw e
+        }
+
+        if (!finished) {
+            HubRuntimeUtil.terminateProcessTree(proc)
+            val out = getFutureSafely(stdoutFuture, 500, proc)
+            val err = getFutureSafely(stderrFuture, 500, proc)
+            return ProcessResult(
+                -1,
+                out,
+                if (err.isBlank()) "Timed out after ${timeoutSeconds}s" else "$err\nTimed out after ${timeoutSeconds}s",
+            )
+        }
+
+        val stdout = getFutureSafely(stdoutFuture, 2000, proc)
+        val stderr = getFutureSafely(stderrFuture, 2000, proc)
+        return ProcessResult(proc.exitValue(), stdout, stderr)
+    }
+
+    private fun getFutureSafely(future: CompletableFuture<String>, timeoutMs: Long, proc: Process): String {
+        return try {
+            future.get(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            HubRuntimeUtil.terminateProcessTree(proc)
+            Thread.currentThread().interrupt()
+            throw e
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun isValidTaskId(taskId: String): Boolean {
+        return taskId.isNotEmpty() &&
+            taskId != "." &&
+            taskId != ".." &&
+            !taskId.startsWith("-") &&
+            !taskId.contains("..") &&
+            SAFE_TASK_ID_REGEX.matches(taskId)
+    }
+
+    private fun isSafeHubBranch(branchName: String): Boolean {
+        if (!branchName.startsWith("hub/")) return false
+        return isValidTaskId(branchName.removePrefix("hub/"))
+    }
+
+    private fun isSafeRefName(refName: String): Boolean {
+        return refName.isNotBlank() &&
+            !refName.startsWith("-") &&
+            !refName.contains("..") &&
+            SAFE_REF_REGEX.matches(refName)
+    }
+
+    companion object {
+        const val WORKTREES_DIR_NAME = ".hub-worktrees"
+        const val MARKER_FILE_NAME = ".hub-worktree.json"
+        private val GITDIR_REGEX = Regex("^gitdir:\\s*(.+)$", RegexOption.MULTILINE)
+        private val COMMIT_SHA_REGEX = Regex("^[0-9a-fA-F]{7,64}$")
+        private val SAFE_TASK_ID_REGEX = Regex("^[A-Za-z0-9._-]+$")
+        private val SAFE_REF_REGEX = Regex("^[A-Za-z0-9._/-]+$")
+        private val EXCLUDE_LOCK = Any()
+        private val FALLBACK_IO_POOL: ExecutorService by lazy {
+            Executors.newFixedThreadPool(4) { r ->
+                Thread(r, "hub-worktree-io").apply { isDaemon = true }
+            }
+        }
+    }
+}
