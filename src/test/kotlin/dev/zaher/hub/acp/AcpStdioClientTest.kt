@@ -193,4 +193,79 @@ class AcpStdioClientTest {
             assertTrue(err.message.orEmpty().contains("ACP request 'initialize' failed"))
         }
     }
+
+    @Test
+    fun `handles concurrent permission prompts and unsupported agent RPCs without stalling on one thread`(@TempDir tmp: Path) {
+        val script = tmp.resolve("mock-concurrent-rpc.sh")
+        Files.writeString(
+            script,
+            """
+            #!/bin/sh
+            while IFS= read -r line; do
+              id=${'$'}(printf '%s' "${'$'}line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+              case "${'$'}line" in
+                *'"method":"initialize"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/new"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-conc","configOptions":[]}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/prompt"'*)
+                  printf '{"jsonrpc":"2.0","id":701,"method":"session/request_permission","params":{"toolCall":{"title":"First blocking approval","kind":"execute"},"options":[{"optionId":"allow-1","name":"Allow 1","kind":"allow_once"}]}}\n'
+                  printf '{"jsonrpc":"2.0","id":702,"method":"session/request_permission","params":{"toolCall":{"title":"Second concurrent approval","kind":"execute"},"options":[{"optionId":"allow-2","name":"Allow 2","kind":"allow_once"}]}}\n'
+                  printf '{"jsonrpc":"2.0","id":703,"method":"fs/read_text_file","params":{"path":"App.php"}}\n'
+                  got_err=0
+                  got_p1=0
+                  got_p2=0
+                  while [ "${'$'}got_err" -eq 0 ] || [ "${'$'}got_p1" -eq 0 ] || [ "${'$'}got_p2" -eq 0 ]; do
+                    IFS= read -r reply || exit 1
+                    case "${'$'}reply" in
+                      *'"id":703'*'-32601'*)
+                        got_err=1
+                        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-conc","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"703-rejected"}}}}\n'
+                        ;;
+                      *'"id":701'*'allow-1'*)
+                        got_p1=1
+                        ;;
+                      *'"id":702'*'allow-2'*)
+                        got_p2=1
+                        ;;
+                    esac
+                  done
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "${'$'}id"
+                  ;;
+              esac
+            done
+            """.trimIndent() + "\n",
+        )
+        Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"))
+
+        val bothPermissionsEntered = java.util.concurrent.CountDownLatch(2)
+        val saw703Rejected = java.util.concurrent.CountDownLatch(1)
+        val concurrentSuccess = java.util.concurrent.atomic.AtomicBoolean(true)
+
+        AcpStdioClient.spawn(
+            launchSpec = AgentLaunchSpec.Binary(script),
+            cwd = tmp,
+            onTextChunk = { if (it.contains("703-rejected")) saw703Rejected.countDown() },
+            onPermissionRequest = { req ->
+                bothPermissionsEntered.countDown()
+                val enteredTogether = bothPermissionsEntered.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                val rpcUnblocked = saw703Rejected.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                if (!enteredTogether || !rpcUnblocked) {
+                    concurrentSuccess.set(false)
+                    null
+                } else {
+                    req.options.firstOrNull()?.optionId
+                }
+            },
+        ).use { client ->
+            client.initialize()
+            val session = client.newSession(tmp)
+            val result = client.prompt(session.sessionId, "Run concurrent checks", timeoutSeconds = 5)
+            assertTrue(concurrentSuccess.get(), "Expected concurrent permission callbacks and RPC rejection to run in parallel")
+            assertEquals("end_turn", result.stopReason)
+            assertEquals("703-rejected", result.assistantText)
+        }
+    }
 }

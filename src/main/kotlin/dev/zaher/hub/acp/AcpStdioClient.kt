@@ -79,15 +79,18 @@ class AcpStdioClient(
     private var activePromptSessionId: String? = null
     private val stderrBuffer = StringBuilder()
 
-    // Bounded executor so blocking permission callbacks never stall stdout reader or exhaust JVM threads
+    // Use MAX_CALLBACK_THREADS core threads with core timeout so up to 4 callbacks run concurrently before queueing.
+    // With corePoolSize = 0 and a bounded queue, ThreadPoolExecutor runs only 1 thread until the queue fills.
     private val callbackExecutor: ExecutorService = ThreadPoolExecutor(
-        0,
+        MAX_CALLBACK_THREADS,
         MAX_CALLBACK_THREADS,
         30L,
         TimeUnit.SECONDS,
         ArrayBlockingQueue(MAX_CALLBACK_QUEUE),
     ) { r ->
         Thread(r, "hub-acp-callback").apply { isDaemon = true }
+    }.apply {
+        allowCoreThreadTimeOut(true)
     }
 
     private val readerThread = Thread(::readLoop, "hub-acp-stdout").apply {
