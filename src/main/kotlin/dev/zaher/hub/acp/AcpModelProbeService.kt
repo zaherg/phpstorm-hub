@@ -8,29 +8,48 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 
 @Service(Service.Level.APP)
-class AcpModelProbeService {
+class AcpModelProbeService internal constructor(
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val maxCacheEntries: Int = MAX_CACHE_ENTRIES,
+    private val maxOptionCacheEntries: Int = MAX_OPTION_CACHE_ENTRIES,
+) {
+    @Suppress("unused")
+    constructor() : this(System::currentTimeMillis, MAX_CACHE_ENTRIES, MAX_OPTION_CACHE_ENTRIES)
+
     private data class TimedResult(val result: AgentProbeResult, val timestampMs: Long)
     private data class ProbeKey(val agentId: String, val commandLine: List<String>, val cwd: String)
     private data class OptionCacheKey(val probeKey: ProbeKey, val configId: String, val value: String)
+    private sealed interface FlightKey {
+        data class Base(val probeKey: ProbeKey) : FlightKey
+        data class Option(val optionKey: OptionCacheKey) : FlightKey
+    }
 
-    private val cache = ConcurrentHashMap<ProbeKey, TimedResult>()
-    private val optionCache = ConcurrentHashMap<OptionCacheKey, TimedResult>()
-    // Single-flight gate per (agent, commandLine, cwd) so rapid UI clicks never spawn parallel probe storms
-    private val inFlight = ConcurrentHashMap<ProbeKey, CompletableFuture<AgentProbeResult>>()
+    private val cacheLock = Any()
+    private val cache = object : LinkedHashMap<ProbeKey, TimedResult>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ProbeKey, TimedResult>?): Boolean =
+            size > maxCacheEntries
+    }
+    private val optionCache = object : LinkedHashMap<OptionCacheKey, TimedResult>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<OptionCacheKey, TimedResult>?): Boolean =
+            size > maxOptionCacheEntries
+    }
+
+    // Separate single-flight keys for base probes vs option-change probes so distinct option changes never collide.
+    private val inFlight = ConcurrentHashMap<FlightKey, CompletableFuture<AgentProbeResult>>()
 
     fun getCached(agent: DiscoveredAgent, cwd: Path): AgentProbeResult? =
-        cache[probeKey(agent, cwd)]?.result
+        readFreshBaseCache(probeKey(agent, cwd), clockMs())?.result
 
     fun probe(agent: DiscoveredAgent, cwd: Path, forceRefresh: Boolean = false): AgentProbeResult {
         val key = probeKey(agent, cwd)
-        val now = System.currentTimeMillis()
-        val cached = cache[key]
+        val now = clockMs()
+        val cached = readFreshBaseCache(key, now)
         if (cached != null) {
             if (!forceRefresh) return cached.result
             if (now - cached.timestampMs < REFRESH_COOLDOWN_MS) return cached.result
         }
 
-        return runSingleFlight(key) {
+        return runSingleFlight(FlightKey.Base(key)) {
             AcpStdioClient.spawn(agent.launchSpec, cwd).use { client ->
                 val init = client.initialize()
                 val session = client.newSession(cwd)
@@ -40,7 +59,7 @@ class AcpModelProbeService {
                     legacyModels = session.legacyModels,
                     supportsMcpServers = init.supportsMcpServers,
                 )
-                cache[key] = TimedResult(result, System.currentTimeMillis())
+                writeBaseCache(key, TimedResult(result, clockMs()))
                 result
             }
         }
@@ -54,10 +73,10 @@ class AcpModelProbeService {
     ): AgentProbeResult {
         val key = probeKey(agent, cwd)
         val optKey = OptionCacheKey(key, configId, value)
-        optionCache[optKey]?.let { return it.result }
+        readFreshOptionCache(optKey, clockMs())?.let { return it.result }
 
-        return runSingleFlight(key) {
-            optionCache[optKey]?.let { return@runSingleFlight it.result }
+        return runSingleFlight(FlightKey.Option(optKey)) {
+            readFreshOptionCache(optKey, clockMs())?.let { return@runSingleFlight it.result }
             AcpStdioClient.spawn(agent.launchSpec, cwd).use { client ->
                 val init = client.initialize()
                 val session = client.newSession(cwd)
@@ -71,12 +90,39 @@ class AcpModelProbeService {
                     legacyModels = session.legacyModels,
                     supportsMcpServers = init.supportsMcpServers,
                 )
-                val ts = System.currentTimeMillis()
-                optionCache[optKey] = TimedResult(result, ts)
-                cache[key] = TimedResult(result, ts)
+                writeOptionCache(optKey, TimedResult(result, clockMs()))
                 result
             }
         }
+    }
+
+    internal fun baseCacheSize(): Int = synchronized(cacheLock) { cache.size }
+    internal fun optionCacheSize(): Int = synchronized(cacheLock) { optionCache.size }
+
+    private fun readFreshBaseCache(key: ProbeKey, nowMs: Long): TimedResult? = synchronized(cacheLock) {
+        val entry = cache[key] ?: return@synchronized null
+        if (nowMs - entry.timestampMs >= CACHE_TTL_MS) {
+            cache.remove(key)
+            return@synchronized null
+        }
+        entry
+    }
+
+    private fun writeBaseCache(key: ProbeKey, entry: TimedResult) = synchronized(cacheLock) {
+        cache[key] = entry
+    }
+
+    private fun readFreshOptionCache(key: OptionCacheKey, nowMs: Long): TimedResult? = synchronized(cacheLock) {
+        val entry = optionCache[key] ?: return@synchronized null
+        if (nowMs - entry.timestampMs >= CACHE_TTL_MS) {
+            optionCache.remove(key)
+            return@synchronized null
+        }
+        entry
+    }
+
+    private fun writeOptionCache(key: OptionCacheKey, entry: TimedResult) = synchronized(cacheLock) {
+        optionCache[key] = entry
     }
 
     private fun probeKey(agent: DiscoveredAgent, cwd: Path): ProbeKey =
@@ -86,7 +132,7 @@ class AcpModelProbeService {
             cwd = cwd.toAbsolutePath().normalize().toString(),
         )
 
-    private fun runSingleFlight(key: ProbeKey, work: () -> AgentProbeResult): AgentProbeResult {
+    private fun runSingleFlight(key: FlightKey, work: () -> AgentProbeResult): AgentProbeResult {
         val newFuture = CompletableFuture<AgentProbeResult>()
         val existing = inFlight.putIfAbsent(key, newFuture)
         if (existing != null) {
@@ -105,6 +151,9 @@ class AcpModelProbeService {
     }
 
     companion object {
-        private const val REFRESH_COOLDOWN_MS = 10_000L
+        internal const val REFRESH_COOLDOWN_MS = 10_000L
+        internal const val CACHE_TTL_MS = 30 * 60 * 1_000L
+        internal const val MAX_CACHE_ENTRIES = 64
+        internal const val MAX_OPTION_CACHE_ENTRIES = 256
     }
 }

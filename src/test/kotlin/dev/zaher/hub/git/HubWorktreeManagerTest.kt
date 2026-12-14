@@ -427,6 +427,25 @@ class HubWorktreeManagerTest {
         return repo
     }
 
+    @Test
+    fun `caps gitSummary changed files at MAX_CHANGED_FILES while keeping tracked edits ahead of untracked noise`(@TempDir tmp: Path) {
+        val repo = initGitRepo(tmp.resolve("many-untracked-repo"))
+        Files.writeString(repo.resolve("index.php"), "<?php echo 'tracked edit';\n")
+        val noiseDir = repo.resolve("unignored-cache")
+        Files.createDirectories(noiseDir)
+        repeat(HubWorktreeManager.MAX_CHANGED_FILES + 75) { i ->
+            Files.writeString(noiseDir.resolve("f-$i.txt"), "noise")
+        }
+
+        val wm = HubWorktreeManager(notifyVfs = false)
+        val summary = wm.gitSummary(repo, "HEAD")
+
+        assertTrue(summary.hasUncommittedChanges)
+        assertEquals(HubWorktreeManager.MAX_CHANGED_FILES, summary.changedFiles.size)
+        assertEquals(HubWorktreeManager.MAX_CHANGED_FILES, summary.detailedFiles.size)
+        assertTrue("index.php" in summary.changedFiles, "Expected tracked edit index.php to be prioritized over untracked noise")
+    }
+
     private fun runGit(cwd: Path, vararg args: String) {
         runGitOutput(cwd, *args)
     }

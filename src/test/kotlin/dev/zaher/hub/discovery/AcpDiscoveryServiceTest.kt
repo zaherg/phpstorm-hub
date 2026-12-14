@@ -4,6 +4,8 @@ import dev.zaher.hub.domain.AgentAuthMode
 import dev.zaher.hub.domain.AgentLaunchSpec
 import dev.zaher.hub.domain.CustomAgentEntry
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -546,6 +548,46 @@ class AcpDiscoveryServiceTest {
         assertEquals(1, agents.size)
         assertTrue(agents[0].id.startsWith("custom.") && agents[0].id.length > "custom.".length)
         assertEquals("日本語エージェント", agents[0].displayName)
+    }
+
+    @Test
+    fun `rejects traversal and separators in findExecutableOnPath, bounds shebang reads, and caps discovery cache`(@TempDir tmp: Path) {
+        val secretBin = makeExecutable(tmp.resolve("secret-bin"))
+        val pathDir = tmp.resolve("bin-dir").also { Files.createDirectories(it) }
+        val okBin = makeExecutable(pathDir.resolve("good-cli"))
+        val nestedDir = pathDir.resolve("sub").also { Files.createDirectories(it) }
+        makeExecutable(nestedDir.resolve("nested-cli"))
+
+        assertTrue(Files.isExecutable(secretBin))
+        assertNull(service.findExecutableOnPath("../secret-bin", pathDir.toString()))
+        assertNull(service.findExecutableOnPath("sub/nested-cli", pathDir.toString()))
+        assertNull(service.findExecutableOnPath("bad\\cli", pathDir.toString()))
+        assertEquals(okBin, service.findExecutableOnPath("good-cli", pathDir.toString()))
+
+        val hugeBinary = tmp.resolve("newline-free-bin")
+        Files.write(hugeBinary, ByteArray(128 * 1024) { 0x41 })
+        assertFalse(service.isNodeJsScript(hugeBinary))
+
+        val nodeShebang = makeNodeScript(tmp.resolve("node-tool"))
+        assertTrue(service.isNodeJsScript(nodeShebang))
+
+        val freshService = AcpDiscoveryService()
+        val configDir = tmp.resolve("cfg").also { Files.createDirectories(it) }
+        val systemDir = tmp.resolve("sys").also { Files.createDirectories(it) }
+        val homeDir = tmp.resolve("home").also { Files.createDirectories(it) }
+        repeat(AcpDiscoveryService.MAX_CACHE_ENTRIES + 10) { idx ->
+            freshService.discoverFromPaths(
+                configDir = configDir,
+                systemDir = systemDir,
+                userHome = homeDir,
+                customAgents = listOf(CustomAgentEntry("Agent $idx", okBin.toString())),
+                platformKey = "darwin-aarch64",
+            )
+        }
+        assertTrue(
+            freshService.cacheSize() <= AcpDiscoveryService.MAX_CACHE_ENTRIES,
+            "Expected discovery cache size <= ${AcpDiscoveryService.MAX_CACHE_ENTRIES}, got ${freshService.cacheSize()}",
+        )
     }
 
     private fun makeExecutable(path: Path): Path {

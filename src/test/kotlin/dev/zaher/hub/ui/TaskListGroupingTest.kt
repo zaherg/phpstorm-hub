@@ -3,6 +3,7 @@ package dev.zaher.hub.ui
 import dev.zaher.hub.domain.TaskRecord
 import dev.zaher.hub.domain.TaskState
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.nio.file.Path
@@ -51,6 +52,39 @@ class TaskListGroupingTest {
         val byId = buildTaskListRows(listOf(t1, t2), rawQuery = "t-222")
         assertEquals(2, byId.size)
         assertEquals("t-222", (byId[1] as TaskListRow.TaskItem).task.taskId)
+    }
+
+    @Test
+    fun `bounds search summary scanning to first 2000 characters`() {
+        val longSummary = "EARLY_NEEDLE " + "x".repeat(3_000) + " LATE_TAIL_NEEDLE"
+        val t = sampleTask("t-long", "Long summary task").copy(summary = longSummary)
+
+        assertEquals(2, buildTaskListRows(listOf(t), rawQuery = "early_needle").size)
+        assertTrue(buildTaskListRows(listOf(t), rawQuery = "late_tail_needle").isEmpty())
+    }
+
+    @Test
+    fun `BoundedLogChunkQueue drops oldest chunks above capacity and drains bounded batches`() {
+        val queue = BoundedLogChunkQueue(maxBufferedChars = 100)
+        queue.offer("A".repeat(60))
+        queue.offer("B".repeat(60))
+        // 120 > 100 -> oldest chunk ("A"*60) dropped, only "B"*60 retained
+        val (batch1, more1) = queue.pollBatch(40)
+        assertEquals("B".repeat(40), batch1)
+        assertTrue(more1)
+        val (batch2, more2) = queue.pollBatch(40)
+        assertEquals("B".repeat(20), batch2)
+        assertFalse(more2)
+        assertTrue(queue.isEmpty())
+
+        // Single oversized chunk keeps only the newest maxBufferedChars tail
+        queue.offer("X".repeat(50) + "Y".repeat(100))
+        val (tailBatch1, tailMore1) = queue.pollBatch(60)
+        assertEquals("Y".repeat(60), tailBatch1)
+        assertTrue(tailMore1)
+        val (tailBatch2, tailMore2) = queue.pollBatch(60)
+        assertEquals("Y".repeat(40), tailBatch2)
+        assertFalse(tailMore2)
     }
 
     private fun sampleTask(

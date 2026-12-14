@@ -14,12 +14,12 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.Closeable
 import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.io.Reader
 import java.nio.charset.StandardCharsets
 import java.nio.file.Path
 import java.util.UUID
@@ -236,9 +236,10 @@ class AcpStdioClient(
 
     private fun readLoop() {
         try {
-            BufferedReader(InputStreamReader(process.inputStream, StandardCharsets.UTF_8), 16_384).use { reader ->
+            InputStreamReader(process.inputStream, StandardCharsets.UTF_8).use { rawReader ->
+                val lineReader = BoundedLineReader(rawReader, MAX_JSON_LINE_CHARS)
                 while (!closed.get()) {
-                    val line = readBoundedLine(reader, MAX_JSON_LINE_CHARS)
+                    val line = lineReader.readLine()
                     if (line === EOF_SENTINEL) break
                     if (line == null) continue
                     val trimmed = line.trim()
@@ -256,28 +257,67 @@ class AcpStdioClient(
         }
     }
 
-    private fun readBoundedLine(reader: BufferedReader, maxChars: Int): String? {
-        val sb = StringBuilder()
-        var oversized = false
-        var sawAny = false
-        while (true) {
-            val ch = reader.read()
-            if (ch == -1) {
-                if (!sawAny) return EOF_SENTINEL
-                return if (oversized) null else sb.toString()
-            }
-            sawAny = true
-            if (ch == '\n'.code) {
-                return if (oversized) null else sb.toString()
-            }
-            if (ch == '\r'.code) continue
-            if (!oversized) {
-                if (sb.length < maxChars) {
-                    sb.append(ch.toChar())
-                } else {
-                    oversized = true
-                    sb.setLength(0)
+    internal class BoundedLineReader(
+        private val reader: Reader,
+        private val maxChars: Int,
+        bufSize: Int = 8_192,
+    ) {
+        private val buf = CharArray(bufSize.coerceAtLeast(16))
+        private var pos = 0
+        private var limit = 0
+        private val sb = StringBuilder()
+
+        fun readLine(): String? {
+            sb.setLength(0)
+            var oversized = false
+            var sawAny = false
+            while (true) {
+                if (pos >= limit) {
+                    val n = reader.read(buf, 0, buf.size)
+                    if (n < 0) {
+                        if (!sawAny) return EOF_SENTINEL
+                        return if (oversized) null else sb.toString()
+                    }
+                    if (n == 0) continue
+                    pos = 0
+                    limit = n
                 }
+                sawAny = true
+                var i = pos
+                var foundNewline = false
+                var segmentStart = pos
+                while (i < limit) {
+                    val c = buf[i]
+                    if (c == '\n' || c == '\r') {
+                        if (!oversized && i > segmentStart) {
+                            appendBounded(segmentStart, i) { oversized = true }
+                        }
+                        if (c == '\n') {
+                            pos = i + 1
+                            foundNewline = true
+                            break
+                        }
+                        segmentStart = i + 1
+                    }
+                    i++
+                }
+                if (foundNewline) {
+                    return if (oversized) null else sb.toString()
+                }
+                if (!oversized && limit > segmentStart) {
+                    appendBounded(segmentStart, limit) { oversized = true }
+                }
+                pos = limit
+            }
+        }
+
+        private inline fun appendBounded(start: Int, end: Int, onOverflow: () -> Unit) {
+            val len = end - start
+            if (sb.length + len <= maxChars) {
+                sb.append(buf, start, len)
+            } else {
+                sb.setLength(0)
+                onOverflow()
             }
         }
     }
@@ -452,7 +492,7 @@ class AcpStdioClient(
 
     companion object {
         private val JSON = Json { ignoreUnknownKeys = true }
-        private val EOF_SENTINEL = String()
+        internal val EOF_SENTINEL = String()
         private const val MAX_CALLBACK_THREADS = 4
         private const val MAX_CALLBACK_QUEUE = 32
         private const val MAX_JSON_LINE_CHARS = 2 * 1024 * 1024

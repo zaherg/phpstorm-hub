@@ -32,7 +32,9 @@ import java.security.MessageDigest
  */
 class HubHistoryStore(private val rootDir: Path) {
     private val json = Json { ignoreUnknownKeys = true }
-    private val ioLock = Any()
+    private val tasksLock = Any()
+    private val logLock = Any()
+    private var lastPersistedIds: Set<String>? = null
 
     private val tasksFile: Path
         get() = rootDir.resolve("tasks.json")
@@ -40,7 +42,7 @@ class HubHistoryStore(private val rootDir: Path) {
     private val logsDir: Path
         get() = rootDir.resolve("logs")
 
-    fun loadTasks(): List<TaskRecord> = synchronized(ioLock) {
+    fun loadTasks(): List<TaskRecord> = synchronized(tasksLock) {
         if (!Files.isRegularFile(tasksFile)) return emptyList()
         val raw = runCatching { Files.readString(tasksFile, StandardCharsets.UTF_8) }.getOrNull() ?: return emptyList()
         val rootObj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return emptyList()
@@ -48,7 +50,7 @@ class HubHistoryStore(private val rootDir: Path) {
         array.mapNotNull { el -> runCatching { decodeTask(el.jsonObject) }.getOrNull() }
     }
 
-    fun saveTasks(tasks: List<TaskRecord>) = synchronized(ioLock) {
+    fun saveTasks(tasks: List<TaskRecord>) = synchronized(tasksLock) {
         val kept = tasks
             .sortedByDescending { it.updatedAtMs }
             .take(MAX_PERSISTED_TASKS)
@@ -62,24 +64,31 @@ class HubHistoryStore(private val rootDir: Path) {
         }.toString()
 
         writeAtomic(tasksFile, payload)
-        pruneUnreferencedLogs(kept.mapTo(HashSet()) { it.taskId })
+        val keptIds = kept.mapTo(HashSet()) { it.taskId }
+        val prevIds = lastPersistedIds
+        lastPersistedIds = keptIds
+        if (prevIds == null || prevIds.any { it !in keptIds }) {
+            pruneUnreferencedLogs(keptIds)
+        }
     }
 
-    fun saveLog(taskId: String, logText: String) = synchronized(ioLock) {
+    fun saveLog(taskId: String, logText: String) {
         if (!SAFE_TASK_ID.matches(taskId)) return
         val capped = if (logText.length > MAX_LOG_CHARS) {
             logText.substring(logText.length - MAX_LOG_CHARS)
         } else {
             logText
         }
-        writeAtomic(logsDir.resolve("$taskId.log"), capped)
+        synchronized(logLock) {
+            writeAtomic(logsDir.resolve("$taskId.log"), capped)
+        }
     }
 
-    fun loadLog(taskId: String): String = synchronized(ioLock) {
+    fun loadLog(taskId: String): String {
         if (!SAFE_TASK_ID.matches(taskId)) return ""
         val file = logsDir.resolve("$taskId.log")
         if (!Files.isRegularFile(file)) return ""
-        runCatching { Files.readString(file, StandardCharsets.UTF_8) }.getOrDefault("")
+        return runCatching { Files.readString(file, StandardCharsets.UTF_8) }.getOrDefault("")
     }
 
     private fun pruneUnreferencedLogs(validIds: Set<String>) {
@@ -91,7 +100,9 @@ class HubHistoryStore(private val rootDir: Path) {
                     if (!name.endsWith(".log")) return@forEach
                     val id = name.removeSuffix(".log")
                     if (id !in validIds) {
-                        runCatching { Files.deleteIfExists(file) }
+                        synchronized(logLock) {
+                            runCatching { Files.deleteIfExists(file) }
+                        }
                     }
                 }
             }

@@ -1,8 +1,10 @@
 package dev.zaher.hub.perf
 
 import dev.zaher.hub.discovery.AcpDiscoveryService
+import dev.zaher.hub.domain.ChangedFile
 import dev.zaher.hub.domain.WorktreeBootstrapConfig
 import dev.zaher.hub.git.HubWorktreeManager
+import dev.zaher.hub.ui.HubDiffOpener
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -104,10 +106,13 @@ class HubPerformanceBenchmarkTest {
         runGit(repo, "commit", "-m", "init")
 
         val vendorDir = repo.resolve("vendor/pkg")
+        val vendorBinDir = repo.resolve("vendor/bin")
         Files.createDirectories(vendorDir)
+        Files.createDirectories(vendorBinDir)
         repeat(200) { idx ->
             Files.writeString(vendorDir.resolve("File$idx.php"), "<?php class File$idx {}\n")
         }
+        Files.createSymbolicLink(vendorBinDir.resolve("phpunit"), Path.of("../pkg/File0.php"))
         Files.writeString(repo.resolve(".env"), "APP_ENV=local\n")
         Files.writeString(repo.resolve(".env.testing"), "APP_ENV=testing\n")
 
@@ -121,6 +126,7 @@ class HubPerformanceBenchmarkTest {
             val wt = wm.createWorktree(repo, "bench-$idx", bootstrap)
             val tCreate = (System.nanoTime() - t0) / 1_000_000.0
             assertTrue(Files.isRegularFile(wt.worktreePath.resolve("vendor/pkg/File199.php")))
+            assertTrue(Files.isSymbolicLink(wt.worktreePath.resolve("vendor/bin/phpunit")))
             assertTrue(Files.isRegularFile(wt.worktreePath.resolve(".env.testing")))
             wtCreateRunsMs.add(tCreate)
 
@@ -136,18 +142,23 @@ class HubPerformanceBenchmarkTest {
         wtCreateRunsMs.sort()
         gitSummaryRunsMs.sort()
 
-        // 3. Log streaming benchmark: full replace vs incremental append over 500 chunks (100KB total)
+        // 3. Log streaming benchmark: wrapped JTextArea over ~246KB (3,000 chunks) with head-trimming matching HubExecutorsPanel
         val chunk = "Executor output line with file path src/Service/AuthController.php and status ok.\n"
         val fullReplaceRunsMs = mutableListOf<Double>()
         val incrementalRunsMs = mutableListOf<Double>()
 
-        repeat(7) {
+        repeat(5) {
             val sbA = StringBuilder()
-            val areaA = JTextArea()
+            val areaA = JTextArea().apply {
+                lineWrap = true
+                wrapStyleWord = true
+                setSize(600, 400)
+            }
             val tA = System.nanoTime()
-            repeat(500) {
+            repeat(3_000) {
                 sbA.append(chunk)
-                if (it % 5 == 0) {
+                if (sbA.length > 200_000) sbA.delete(0, sbA.length - 120_000)
+                if (it % 25 == 0) {
                     areaA.text = sbA.toString()
                     areaA.caretPosition = areaA.document.length
                 }
@@ -155,29 +166,67 @@ class HubPerformanceBenchmarkTest {
             areaA.text = sbA.toString()
             fullReplaceRunsMs.add((System.nanoTime() - tA) / 1_000_000.0)
 
-            val areaB = JTextArea()
+            val areaB = JTextArea().apply {
+                lineWrap = true
+                wrapStyleWord = true
+                setSize(600, 400)
+            }
             val pending = StringBuilder()
             val tB = System.nanoTime()
-            repeat(500) {
+            repeat(3_000) {
                 pending.append(chunk)
-                if (it % 5 == 0) {
+                if (it % 25 == 0) {
                     areaB.append(pending.toString())
                     pending.setLength(0)
+                    val doc = areaB.document
+                    if (doc.length > 200_000) doc.remove(0, doc.length - 120_000)
                 }
             }
-            if (pending.isNotEmpty()) areaB.append(pending.toString())
+            if (pending.isNotEmpty()) {
+                areaB.append(pending.toString())
+                val doc = areaB.document
+                if (doc.length > 200_000) doc.remove(0, doc.length - 120_000)
+            }
             incrementalRunsMs.add((System.nanoTime() - tB) / 1_000_000.0)
 
-            assertEquals(areaA.text.length, areaB.text.length)
+            assertTrue(areaB.document.length in 120_000..200_000)
+            assertTrue(areaA.document.length in 120_000..200_000)
         }
         fullReplaceRunsMs.sort()
         incrementalRunsMs.sort()
 
+        // 4. Batched diff benchmark: 50 modified tracked files via single git cat-file --batch
+        val diffRepo = tmp.resolve("diff-50-bench")
+        Files.createDirectories(diffRepo)
+        runGit(diffRepo, "init", "-b", "main")
+        runGit(diffRepo, "config", "user.email", "bench@example.com")
+        runGit(diffRepo, "config", "user.name", "Bench")
+        val diffFiles = (0 until 50).map { i ->
+            val rel = "src/Class$i.php"
+            val p = diffRepo.resolve(rel)
+            Files.createDirectories(p.parent)
+            Files.writeString(p, "<?php\nclass Class$i { public function v(): int { return $i; } }\n")
+            ChangedFile(rel)
+        }
+        runGit(diffRepo, "add", ".")
+        runGit(diffRepo, "commit", "-m", "base 50 files")
+        for ((i, f) in diffFiles.withIndex()) {
+            Files.writeString(diffRepo.resolve(f.path), "<?php\nclass Class$i { public function v(): int { return ${i + 1}; } }\n")
+        }
+        val diffRunsMs = (1..5).map {
+            val t0 = System.nanoTime()
+            val pairs = HubDiffOpener.loadDiffFilePairs(diffRepo, "HEAD", diffFiles)
+            val elapsed = (System.nanoTime() - t0) / 1_000_000.0
+            assertEquals(50, pairs.size)
+            elapsed
+        }.sorted()
+
         println("BENCH_DISCOVERY_100x_MS: median=%.2f range=[%.2f, %.2f]".format(discoveryRunsMs[3], discoveryRunsMs.first(), discoveryRunsMs.last()))
         println("BENCH_WORKTREE_CREATE_MS: median=%.2f range=[%.2f, %.2f]".format(wtCreateRunsMs[2], wtCreateRunsMs.first(), wtCreateRunsMs.last()))
         println("BENCH_GIT_SUMMARY_MS: median=%.2f range=[%.2f, %.2f]".format(gitSummaryRunsMs[2], gitSummaryRunsMs.first(), gitSummaryRunsMs.last()))
-        println("BENCH_LOG_FULL_REPLACE_MS: median=%.2f range=[%.2f, %.2f]".format(fullReplaceRunsMs[3], fullReplaceRunsMs.first(), fullReplaceRunsMs.last()))
-        println("BENCH_LOG_INCREMENTAL_MS: median=%.2f range=[%.2f, %.2f]".format(incrementalRunsMs[3], incrementalRunsMs.first(), incrementalRunsMs.last()))
+        println("BENCH_LOG_WRAPPED_REPLACE_MS: median=%.2f range=[%.2f, %.2f]".format(fullReplaceRunsMs[2], fullReplaceRunsMs.first(), fullReplaceRunsMs.last()))
+        println("BENCH_LOG_WRAPPED_INCREMENTAL_MS: median=%.2f range=[%.2f, %.2f]".format(incrementalRunsMs[2], incrementalRunsMs.first(), incrementalRunsMs.last()))
+        println("BENCH_DIFF_50_FILES_MS: median=%.2f range=[%.2f, %.2f]".format(diffRunsMs[2], diffRunsMs.first(), diffRunsMs.last()))
     }
 
     private fun makeExecutable(path: Path): Path {

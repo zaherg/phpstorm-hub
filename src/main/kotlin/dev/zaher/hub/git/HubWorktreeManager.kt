@@ -207,13 +207,31 @@ class HubWorktreeManager(
             }
         }
 
-        val detailed = byPath.values.toList()
+        val detailed = capChangedFiles(byPath.values)
         return WorktreeGitSummary(
             headCommit = headFuture.join(),
             changedFiles = detailed.map { it.path },
             detailedFiles = detailed,
             hasUncommittedChanges = hasUncommitted,
         )
+    }
+
+    private fun capChangedFiles(files: Collection<ChangedFile>): List<ChangedFile> {
+        if (files.size <= MAX_CHANGED_FILES) return files.toList()
+        val capped = ArrayList<ChangedFile>(MAX_CHANGED_FILES)
+        for (file in files) {
+            if (!file.isUntracked) {
+                capped.add(file)
+                if (capped.size >= MAX_CHANGED_FILES) return capped
+            }
+        }
+        for (file in files) {
+            if (file.isUntracked) {
+                capped.add(file)
+                if (capped.size >= MAX_CHANGED_FILES) return capped
+            }
+        }
+        return capped
     }
 
     fun removeWorktree(
@@ -1033,6 +1051,7 @@ class HubWorktreeManager(
         const val WORKTREES_DIR_NAME = ".hub-worktrees"
         const val MARKER_FILE_NAME = ".hub-worktree.json"
         internal const val MAX_PROCESS_OUTPUT_BYTES = 2 * 1024 * 1024
+        internal const val MAX_CHANGED_FILES = 1_000
         private val GITDIR_REGEX = Regex("^gitdir:\\s*(.+)$", RegexOption.MULTILINE)
         private val FULL_COMMIT_SHA_REGEX = Regex("^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$")
         private val SAFE_TASK_ID_REGEX = Regex("^[A-Za-z0-9._-]+$")

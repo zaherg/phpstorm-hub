@@ -75,12 +75,19 @@ data class HubConfigData(
 @Service(Service.Level.APP)
 @State(name = "PhpStormHubAppSettings", storages = [Storage("phpstormHub.xml")])
 class HubAppSettings : PersistentStateComponent<HubConfigData> {
+    private val lock = Any()
     private var state = HubConfigData()
 
-    override fun getState(): HubConfigData = state
+    override fun getState(): HubConfigData = synchronized(lock) { state }
 
-    override fun loadState(state: HubConfigData) {
-        this.state = state
+    override fun loadState(state: HubConfigData) = synchronized(lock) {
+        this.state = state.copy()
+    }
+
+    fun snapshot(): HubConfigData = synchronized(lock) { state.copy() }
+
+    fun setForceDeleteUnmergedWorktrees(enabled: Boolean) = synchronized(lock) {
+        state.forceDeleteUnmergedWorktrees = enabled
     }
 
     companion object {
@@ -100,22 +107,47 @@ data class HubProjectOverridesState(
 @Service(Service.Level.APP)
 @State(name = "PhpStormHubProjectOverrides", storages = [Storage("phpstormHubProjects.xml")])
 class HubProjectOverridesStore : PersistentStateComponent<HubProjectOverridesState> {
+    private val lock = Any()
     private var state = HubProjectOverridesState()
 
-    override fun getState(): HubProjectOverridesState = state
-
-    override fun loadState(state: HubProjectOverridesState) {
-        this.state = state
+    override fun getState(): HubProjectOverridesState = synchronized(lock) {
+        val copy = LinkedHashMap<String, HubProjectConfigData>(state.projects.size)
+        for ((k, v) in state.projects) {
+            copy[k] = HubProjectConfigData(
+                useProjectOverrides = v.useProjectOverrides,
+                config = v.config.copy(),
+            )
+        }
+        HubProjectOverridesState(projects = copy)
     }
 
-    fun getOrDefault(projectKey: String): HubProjectConfigData =
-        state.projects[projectKey] ?: HubProjectConfigData()
+    override fun loadState(state: HubProjectOverridesState) = synchronized(lock) {
+        val copy = LinkedHashMap<String, HubProjectConfigData>(state.projects.size)
+        for ((k, v) in state.projects) {
+            copy[k] = HubProjectConfigData(
+                useProjectOverrides = v.useProjectOverrides,
+                config = v.config.copy(),
+            )
+        }
+        this.state = HubProjectOverridesState(projects = copy)
+    }
 
-    fun save(projectKey: String, data: HubProjectConfigData) {
+    fun getOrDefault(projectKey: String): HubProjectConfigData = synchronized(lock) {
+        val existing = state.projects[projectKey] ?: return@synchronized HubProjectConfigData()
+        HubProjectConfigData(
+            useProjectOverrides = existing.useProjectOverrides,
+            config = existing.config.copy(),
+        )
+    }
+
+    fun save(projectKey: String, data: HubProjectConfigData) = synchronized(lock) {
         if (!data.useProjectOverrides && data.config == HubConfigData()) {
             state.projects.remove(projectKey)
         } else {
-            state.projects[projectKey] = data
+            state.projects[projectKey] = HubProjectConfigData(
+                useProjectOverrides = data.useProjectOverrides,
+                config = data.config.copy(),
+            )
         }
     }
 
@@ -165,15 +197,24 @@ class HubProjectSettings internal constructor(
     }
 
     fun effectiveConfig(): HubConfigData =
-        effectiveConfig { HubAppSettings.getInstance().state }
+        effectiveConfig { HubAppSettings.getInstance().snapshot() }
 
     internal fun effectiveConfig(appConfigProvider: () -> HubConfigData): HubConfigData {
         val current = state
-        return if (current.useProjectOverrides) current.config else appConfigProvider()
+        return (if (current.useProjectOverrides) current.config else appConfigProvider()).copy()
     }
 
     fun setForceDeleteUnmergedWorktrees(enabled: Boolean) {
-        setForceDeleteUnmergedWorktrees(enabled) { HubAppSettings.getInstance().state }
+        val current = state
+        if (current.useProjectOverrides) {
+            val updated = current.config.copy(forceDeleteUnmergedWorktrees = enabled)
+            storeProvider().save(
+                projectKey,
+                HubProjectConfigData(useProjectOverrides = true, config = updated),
+            )
+        } else {
+            HubAppSettings.getInstance().setForceDeleteUnmergedWorktrees(enabled)
+        }
     }
 
     internal fun setForceDeleteUnmergedWorktrees(enabled: Boolean, appConfigProvider: () -> HubConfigData) {

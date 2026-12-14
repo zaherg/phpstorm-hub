@@ -3,18 +3,22 @@ package dev.zaher.hub.ui
 import com.intellij.diff.DiffContentFactory
 import com.intellij.diff.DiffDialogHints
 import com.intellij.diff.DiffManager
+import com.intellij.diff.chains.DiffRequestProducer
 import com.intellij.diff.chains.SimpleDiffRequestChain
+import com.intellij.diff.requests.DiffRequest
 import com.intellij.diff.requests.SimpleDiffRequest
 import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.application.ApplicationManager
-import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.fileTypes.FileTypeManager
+import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
+import com.intellij.openapi.util.UserDataHolder
 import com.intellij.util.concurrency.AppExecutorUtil
 import dev.zaher.hub.domain.ChangedFile
 import dev.zaher.hub.domain.HubRuntimeUtil
 import dev.zaher.hub.domain.TaskRecord
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
@@ -68,35 +72,39 @@ object HubDiffOpener {
         }
 
         val baseRef = task.baseCommit.takeIf { it.isNotBlank() && it != "HEAD" } ?: baseBranch
+        val producers = files.map { file ->
+            val displayPath = if (file.oldPath != null && file.oldPath != file.path) {
+                "${file.oldPath} -> ${file.path}"
+            } else {
+                file.path
+            }
+            val title = "${task.taskId}: $displayPath (${task.branchName})"
+            object : DiffRequestProducer {
+                override fun getName(): String = displayPath
 
-        // Load git base contents and worktree files concurrently off the EDT using IntelliJ's pooled executor
-        diffExecutor().execute {
-            val pairs = loadDiffFilePairs(task.worktreePath, baseRef, files)
-
-            ApplicationManager.getApplication().invokeLater({
-                if (project.isDisposed) return@invokeLater
-                val contentFactory = DiffContentFactory.getInstance()
-                val fileTypeManager = FileTypeManager.getInstance()
-                val requests = pairs.map { pair ->
-                    val fileType = fileTypeManager.getFileTypeByFileName(safeFileName(pair.relPath))
+                override fun process(context: UserDataHolder, indicator: ProgressIndicator): DiffRequest {
+                    indicator.checkCanceled()
+                    val pair = loadDiffFilePair(task.worktreePath, baseRef, file)
+                    indicator.checkCanceled()
+                    val fileType = FileTypeManager.getInstance().getFileTypeByFileName(safeFileName(pair.relPath))
+                    val contentFactory = DiffContentFactory.getInstance()
                     val beforeContent = contentFactory.create(project, pair.beforeText, fileType)
                     val afterContent = contentFactory.create(project, pair.afterText, fileType)
-                    val displayPath = if (pair.oldPath != null && pair.oldPath != pair.relPath) {
-                        "${pair.oldPath} -> ${pair.relPath}"
-                    } else {
-                        pair.relPath
-                    }
-                    SimpleDiffRequest(
-                        "${task.taskId}: $displayPath (${task.branchName})",
+                    return SimpleDiffRequest(
+                        title,
                         beforeContent,
                         afterContent,
                         baseRef,
                         task.branchName,
                     )
                 }
-                DiffManager.getInstance().showDiff(project, SimpleDiffRequestChain(requests), DiffDialogHints.DEFAULT)
-            }, ModalityState.any())
+            }
         }
+        DiffManager.getInstance().showDiff(
+            project,
+            SimpleDiffRequestChain.fromProducers(producers),
+            DiffDialogHints.DEFAULT,
+        )
     }
 
     internal fun loadDiffFilePairs(
@@ -104,10 +112,58 @@ object HubDiffOpener {
         baseRef: String,
         files: List<ChangedFile>,
     ): List<DiffFilePair> {
+        if (files.isEmpty()) return emptyList()
+        if (files.size == 1) {
+            return listOf(loadDiffFilePair(worktreePath, baseRef, files[0]))
+        }
+
+        val batchSpecs = mutableListOf<Pair<Int, String>>()
+        val canBatchRef = baseRef.isNotBlank() && !baseRef.startsWith("-") && baseRef.none { it.isWhitespace() }
+        if (canBatchRef) {
+            for ((idx, file) in files.withIndex()) {
+                val beforeRel = file.oldPath ?: file.path
+                if (!file.isUntracked &&
+                    isSafeRelativePath(file.path) &&
+                    isSafeRelativePath(beforeRel) &&
+                    '\n' !in beforeRel &&
+                    '\r' !in beforeRel
+                ) {
+                    batchSpecs.add(idx to beforeRel)
+                }
+            }
+        }
+
+        val batchedBefore: Map<Int, String> = if (batchSpecs.size >= 2) {
+            readGitFilesBatch(worktreePath, baseRef, batchSpecs)
+        } else {
+            emptyMap()
+        }
+
         val executor = diffExecutor()
-        val futures = files.map { file ->
+        val futures = files.mapIndexed { idx, file ->
             CompletableFuture.supplyAsync({
-                loadDiffFilePair(worktreePath, baseRef, file)
+                val relPath = file.path
+                if (!isSafeRelativePath(relPath)) {
+                    return@supplyAsync DiffFilePair(relPath = relPath, beforeText = "", afterText = "", oldPath = file.oldPath)
+                }
+                val beforeRelPath = file.oldPath ?: relPath
+                val beforeText = when {
+                    file.isUntracked || !isSafeRelativePath(beforeRelPath) -> ""
+                    batchedBefore.containsKey(idx) -> batchedBefore.getValue(idx)
+                    else -> readGitFileSafe(worktreePath, baseRef, beforeRelPath)
+                }
+                val containedAfterPath = resolveContainedPath(worktreePath, relPath)
+                val afterText = if (containedAfterPath != null) {
+                    readLocalFileSafe(containedAfterPath)
+                } else {
+                    ""
+                }
+                DiffFilePair(
+                    relPath = relPath,
+                    beforeText = beforeText,
+                    afterText = afterText,
+                    oldPath = file.oldPath,
+                )
             }, executor)
         }
         return futures.map { it.join() }
@@ -228,6 +284,148 @@ object HubDiffOpener {
             return tooLargePlaceholder(result.totalBytes)
         }
         return decodeTextOrPlaceholder(result.bytes)
+    }
+
+    private fun readGitFilesBatch(
+        worktreePath: Path,
+        ref: String,
+        specs: List<Pair<Int, String>>,
+    ): Map<Int, String> {
+        val proc = runCatching {
+            val pb = ProcessBuilder(
+                "git", "-C", worktreePath.toString(),
+                "-c", "core.fsmonitor=false",
+                "-c", "core.hooksPath=/dev/null",
+                "cat-file", "--batch",
+            )
+            val env = pb.environment()
+            runCatching {
+                HubRuntimeUtil.loginEnvironment().forEach { (k, v) -> env[k] = v }
+            }
+            pb.start()
+        }.getOrNull() ?: return emptyMap()
+
+        val errFuture = drainAsync(proc.errorStream)
+        val writerThread = Thread({
+            runCatching {
+                proc.outputStream.bufferedWriter(StandardCharsets.UTF_8).use { writer ->
+                    for ((_, relPath) in specs) {
+                        writer.write("$ref:$relPath\n")
+                    }
+                    writer.flush()
+                }
+            }
+        }, "hub-diff-batch-stdin").apply {
+            isDaemon = true
+            start()
+        }
+
+        val results = HashMap<Int, String>(specs.size)
+        var parseOk = true
+        try {
+            BufferedInputStream(proc.inputStream, 16_384).use { input ->
+                for ((idx, _) in specs) {
+                    val header = readHeaderLine(input)
+                    if (header == null) {
+                        parseOk = false
+                        break
+                    }
+                    if (header.endsWith(" missing") || header.endsWith(" ambiguous")) {
+                        results[idx] = ""
+                        continue
+                    }
+                    val parts = header.split(' ')
+                    val size = if (parts.size == 3) parts[2].toLongOrNull() else null
+                    if (size == null || size < 0L) {
+                        parseOk = false
+                        break
+                    }
+                    val objType = parts[1]
+                    if (objType != "blob") {
+                        if (!skipExactBytes(input, size) || !consumeBatchNewline(input)) {
+                            parseOk = false
+                            break
+                        }
+                        results[idx] = ""
+                    } else if (size > MAX_DIFF_BYTES) {
+                        if (!skipExactBytes(input, size) || !consumeBatchNewline(input)) {
+                            parseOk = false
+                            break
+                        }
+                        results[idx] = tooLargePlaceholder(size)
+                    } else {
+                        val bytes = readExactBytes(input, size.toInt())
+                        if (bytes == null || !consumeBatchNewline(input)) {
+                            parseOk = false
+                            break
+                        }
+                        results[idx] = decodeTextOrPlaceholder(bytes)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            parseOk = false
+        }
+
+        runCatching { writerThread.join(2_000) }
+        val finished = try {
+            proc.waitFor(15, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            HubRuntimeUtil.terminateProcessTree(proc)
+            Thread.currentThread().interrupt()
+            return emptyMap()
+        }
+        if (!finished) {
+            HubRuntimeUtil.terminateProcessTree(proc)
+            return emptyMap()
+        }
+        runCatching { errFuture.get(500, TimeUnit.MILLISECONDS) }
+        if (!parseOk || proc.exitValue() != 0) {
+            return emptyMap()
+        }
+        return results
+    }
+
+    private fun readHeaderLine(input: InputStream): String? {
+        val out = ByteArrayOutputStream(128)
+        while (true) {
+            val b = input.read()
+            if (b < 0) return if (out.size() == 0) null else out.toString(StandardCharsets.UTF_8)
+            if (b == '\n'.code) break
+            if (b != '\r'.code) {
+                if (out.size() >= 4096) return null
+                out.write(b)
+            }
+        }
+        return out.toString(StandardCharsets.UTF_8)
+    }
+
+    private fun readExactBytes(input: InputStream, count: Int): ByteArray? {
+        val bytes = ByteArray(count)
+        var offset = 0
+        while (offset < count) {
+            val n = input.read(bytes, offset, count - offset)
+            if (n < 0) return null
+            offset += n
+        }
+        return bytes
+    }
+
+    private fun skipExactBytes(input: InputStream, count: Long): Boolean {
+        val buf = ByteArray(8192)
+        var remaining = count
+        while (remaining > 0L) {
+            val toRead = minOf(remaining, buf.size.toLong()).toInt()
+            val n = input.read(buf, 0, toRead)
+            if (n < 0) return false
+            remaining -= n
+        }
+        return true
+    }
+
+    private fun consumeBatchNewline(input: InputStream): Boolean {
+        val b = input.read()
+        return b == '\n'.code
     }
 
     private fun readCappedAsync(stream: InputStream, maxBytes: Int): CompletableFuture<CappedReadResult> {

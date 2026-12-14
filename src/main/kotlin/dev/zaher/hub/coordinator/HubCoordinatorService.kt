@@ -2,6 +2,7 @@ package dev.zaher.hub.coordinator
 
 import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
@@ -53,6 +54,7 @@ class HubCoordinatorService(
     private val runner: AcpExecutorRunner = AcpExecutorRunner(),
     private val historyStore: HubHistoryStore? = null,
     private val projectTrustChecker: () -> Boolean = { project == null || TrustedProjects.isProjectTrusted(project) },
+    private val loadHistoryAsync: Boolean = false,
 ) : Disposable {
     @Suppress("unused")
     constructor(project: Project) : this(
@@ -75,6 +77,7 @@ class HubCoordinatorService(
             }
         },
         historyStore = project.basePath?.let { HubHistoryStore.forProjectRoot(Path.of(it)) },
+        loadHistoryAsync = true,
     )
 
     private val tasks = ConcurrentHashMap<String, TaskRecord>()
@@ -82,6 +85,10 @@ class HubCoordinatorService(
     private val baseBranches = ConcurrentHashMap<String, String>()
     private val sessions = ConcurrentHashMap<String, AcpExecutorSession>()
     private val logs = ConcurrentHashMap<String, StringBuilder>()
+    private val dirtyLogTaskIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val logPersistScheduled: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val tasksDirty = AtomicBoolean(false)
+    private val tasksPersistScheduled = AtomicBoolean(false)
     private val permissionQueues = HashMap<String, ArrayDeque<Pair<PendingPermission, CompletableFuture<String?>>>>()
     private val listeners = CopyOnWriteArrayList<HubStateListener>()
     private val workerThreadSeq = AtomicInteger(0)
@@ -99,7 +106,19 @@ class HubCoordinatorService(
     private var sessionDispatchCount = 0
 
     init {
-        loadPersistedHistory()
+        val shouldLoadAsync = loadHistoryAsync &&
+            runCatching { ApplicationManager.getApplication()?.isDispatchThread == true }.getOrDefault(false)
+        if (shouldLoadAsync) {
+            runCatching {
+                persistenceExecutor.execute {
+                    if (!disposed.get()) {
+                        loadPersistedHistory(notifyListeners = true)
+                    }
+                }
+            }
+        } else {
+            loadPersistedHistory(notifyListeners = false)
+        }
     }
 
     @Volatile
@@ -120,11 +139,17 @@ class HubCoordinatorService(
 
     fun getBaseBranch(taskId: String): String = baseBranches[taskId] ?: "HEAD"
 
+    fun getCachedLog(taskId: String): String? {
+        logs[taskId]?.let { return synchronized(it) { it.toString() } }
+        return if (historyStore == null) "" else null
+    }
+
     fun getLog(taskId: String): String {
         logs[taskId]?.let { return synchronized(it) { it.toString() } }
         val loaded = historyStore?.loadLog(taskId).orEmpty()
-        if (loaded.isNotEmpty()) {
-            val sb = logs.computeIfAbsent(taskId) { StringBuilder(loaded) }
+        if (loaded.isNotEmpty() || tasks.containsKey(taskId)) {
+            val created = StringBuilder(loaded)
+            val sb = logs.putIfAbsent(taskId, created) ?: created
             return synchronized(sb) { sb.toString() }
         }
         return ""
@@ -256,6 +281,8 @@ class HubCoordinatorService(
             }
             sessionDispatchCount++
             tasks[taskId] = initial
+            logs.putIfAbsent(taskId, StringBuilder())
+            evictOldTasksLocked()
             stateChanged.signalAll()
         }
         notifyTasksChanged()
@@ -439,6 +466,7 @@ class HubCoordinatorService(
             )
             tasks[taskId] = next
             sessionToClose = sessions.remove(taskId)
+            evictOldTasksLocked()
             stateChanged.signalAll()
             next
         }
@@ -462,6 +490,7 @@ class HubCoordinatorService(
             tasks[taskId] = next
             drainedFutures = drainPermissionsLocked(taskId)
             sessionToClose = sessions.remove(taskId)
+            evictOldTasksLocked()
             stateChanged.signalAll()
             next
         }
@@ -478,20 +507,71 @@ class HubCoordinatorService(
     }
 
     fun finishSession(resetDispatchBudget: Boolean = false): List<TaskRecord> {
-        for (taskId in tasks.keys.toList()) {
-            val rec = tasks[taskId] ?: continue
-            if (!rec.state.isTerminal) {
+        val drainedFutures = mutableListOf<CompletableFuture<String?>>()
+        val sessionsToCancelAndClose = mutableListOf<AcpExecutorSession>()
+        val sessionsToCloseOnly = mutableListOf<AcpExecutorSession>()
+        val cancelledTaskIds = mutableListOf<String>()
+        var changed = false
+
+        stateLock.withLock {
+            val now = System.currentTimeMillis()
+            for ((taskId, rec) in tasks.entries.toList()) {
+                if (rec.state.isTerminal) continue
                 if (rec.state == TaskState.RUNNING || rec.state == TaskState.QUEUED || rec.state == TaskState.WAITING_INPUT) {
-                    cancelTask(taskId)
+                    tasks[taskId] = rec.copy(
+                        state = TaskState.CANCELLED,
+                        pendingPermission = null,
+                        updatedAtMs = now,
+                    )
+                    drainedFutures.addAll(drainPermissionsLocked(taskId))
+                    sessions.remove(taskId)?.let { sessionsToCancelAndClose.add(it) }
+                    cancelledTaskIds.add(taskId)
+                    changed = true
                 } else {
-                    closeSession(taskId)
+                    sessions.remove(taskId)?.let { sessionsToCloseOnly.add(it) }
                 }
             }
-        }
-        if (resetDispatchBudget) {
-            stateLock.withLock {
+            if (resetDispatchBudget) {
                 sessionDispatchCount = 0
             }
+            if (changed) {
+                evictOldTasksLocked()
+                stateChanged.signalAll()
+            }
+        }
+
+        for (future in drainedFutures) {
+            future.complete(null)
+        }
+
+        val closeFutures = buildList {
+            for (session in sessionsToCancelAndClose) {
+                add(
+                    CompletableFuture.runAsync {
+                        runCatching { session.cancel() }
+                        runCatching { session.close() }
+                    },
+                )
+            }
+            for (session in sessionsToCloseOnly) {
+                add(
+                    CompletableFuture.runAsync {
+                        runCatching { session.close() }
+                    },
+                )
+            }
+        }
+        if (closeFutures.isNotEmpty()) {
+            runCatching {
+                CompletableFuture.allOf(*closeFutures.toTypedArray()).get(5, TimeUnit.SECONDS)
+            }
+        }
+
+        for (taskId in cancelledTaskIds) {
+            persistLogAsync(taskId)
+        }
+        if (changed) {
+            notifyTasksChanged()
         }
         return listTasks()
     }
@@ -526,6 +606,7 @@ class HubCoordinatorService(
                     hasUncommittedChanges = false,
                     updatedAtMs = System.currentTimeMillis(),
                 )
+                evictOldTasksLocked()
                 stateChanged.signalAll()
             }
         }
@@ -806,10 +887,11 @@ class HubCoordinatorService(
                     filesChanged = git?.changedFiles.orEmpty(),
                     changedFiles = git?.detailedFiles.orEmpty(),
                     hasUncommittedChanges = git?.hasUncommittedChanges ?: false,
-                    summary = assistantText.ifBlank { "Executor finished turn." },
+                    summary = assistantText.ifBlank { "Executor finished turn." }.take(MAX_IN_MEMORY_SUMMARY_CHARS),
                     pendingPermission = null,
                     updatedAtMs = System.currentTimeMillis(),
                 )
+                evictOldTasksLocked()
                 stateChanged.signalAll()
                 true
             }
@@ -873,7 +955,7 @@ class HubCoordinatorService(
             } else {
                 tasks[taskId] = current.copy(
                     state = TaskState.FAILED,
-                    errorMessage = msg,
+                    errorMessage = msg.take(MAX_IN_MEMORY_ERROR_CHARS),
                     pendingPermission = null,
                     lastCommitHash = git?.headCommit ?: current.lastCommitHash,
                     filesChanged = git?.changedFiles ?: current.filesChanged,
@@ -882,6 +964,7 @@ class HubCoordinatorService(
                     updatedAtMs = System.currentTimeMillis(),
                 )
                 drainedFutures = drainPermissionsLocked(taskId)
+                evictOldTasksLocked()
                 stateChanged.signalAll()
                 true
             }
@@ -1099,79 +1182,163 @@ class HubCoordinatorService(
         }
     }
 
-    private fun loadPersistedHistory() {
+    private fun evictOldTasksLocked() {
+        val excess = tasks.size - MAX_IN_MEMORY_TASKS
+        if (excess <= 0) return
+        val candidates = tasks.values
+            .asSequence()
+            .filter {
+                it.state != TaskState.QUEUED &&
+                    it.state != TaskState.RUNNING &&
+                    it.state != TaskState.WAITING_INPUT &&
+                    !sessions.containsKey(it.taskId)
+            }
+            .sortedWith(
+                compareByDescending<TaskRecord> { it.state.isTerminal }
+                    .thenByDescending { it.worktreeCleaned }
+                    .thenBy { it.updatedAtMs },
+            )
+            .take(excess)
+            .toList()
+        for (victim in candidates) {
+            tasks.remove(victim.taskId)
+            logs.remove(victim.taskId)
+            restoredTaskIds.remove(victim.taskId)
+            baseBranches.remove(victim.taskId)
+            dirtyLogTaskIds.remove(victim.taskId)
+        }
+    }
+
+    private fun loadPersistedHistory(notifyListeners: Boolean) {
         val store = historyStore ?: return
         val loaded = runCatching { store.loadTasks() }.getOrDefault(emptyList())
         if (loaded.isEmpty()) return
         var needsResave = false
-        for (task in loaded) {
-            var reconciled = task
-            if (reconciled.state == TaskState.QUEUED ||
-                reconciled.state == TaskState.RUNNING ||
-                reconciled.state == TaskState.WAITING_INPUT
-            ) {
-                reconciled = reconciled.copy(
-                    state = TaskState.FAILED,
-                    errorMessage = reconciled.errorMessage ?: "Interrupted by IDE restart",
-                    pendingPermission = null,
-                    acpSessionId = null,
-                )
-                needsResave = true
+        var insertedAny = false
+        stateLock.withLock {
+            for (task in loaded) {
+                var reconciled = task
+                if (reconciled.state == TaskState.QUEUED ||
+                    reconciled.state == TaskState.RUNNING ||
+                    reconciled.state == TaskState.WAITING_INPUT
+                ) {
+                    reconciled = reconciled.copy(
+                        state = TaskState.FAILED,
+                        errorMessage = reconciled.errorMessage ?: "Interrupted by IDE restart",
+                        pendingPermission = null,
+                        acpSessionId = null,
+                    )
+                    needsResave = true
+                }
+                if (!reconciled.worktreeCleaned && !Files.isDirectory(reconciled.worktreePath)) {
+                    reconciled = reconciled.copy(
+                        worktreeCleaned = true,
+                        hasUncommittedChanges = false,
+                    )
+                    needsResave = true
+                }
+                if (tasks.putIfAbsent(reconciled.taskId, reconciled) == null) {
+                    restoredTaskIds.add(reconciled.taskId)
+                    insertedAny = true
+                }
             }
-            if (!reconciled.worktreeCleaned && !Files.isDirectory(reconciled.worktreePath)) {
-                reconciled = reconciled.copy(
-                    worktreeCleaned = true,
-                    hasUncommittedChanges = false,
-                )
-                needsResave = true
+            evictOldTasksLocked()
+            if (insertedAny) {
+                stateChanged.signalAll()
             }
-            tasks[reconciled.taskId] = reconciled
-            restoredTaskIds.add(reconciled.taskId)
         }
         if (needsResave) {
-            persistTasksAsync(listTasks())
+            persistTasksAsync()
+        }
+        if (notifyListeners && insertedAny) {
+            notifyListenersOnly(listTasks())
         }
     }
 
-    private fun persistTasksAsync(snapshot: List<TaskRecord>) {
+    private fun persistTasksAsync() {
         val store = historyStore ?: return
         if (disposed.get()) return
-        runCatching {
+        tasksDirty.set(true)
+        if (!tasksPersistScheduled.compareAndSet(false, true)) return
+        val submitted = runCatching {
             persistenceExecutor.execute {
-                runCatching { store.saveTasks(snapshot) }
+                try {
+                    while (!disposed.get() && tasksDirty.getAndSet(false)) {
+                        runCatching { store.saveTasks(listTasks()) }
+                    }
+                } finally {
+                    tasksPersistScheduled.set(false)
+                    if (!disposed.get() && tasksDirty.get()) {
+                        persistTasksAsync()
+                    }
+                }
             }
+        }.isSuccess
+        if (!submitted) {
+            tasksPersistScheduled.set(false)
         }
     }
 
     private fun persistLogAsync(taskId: String) {
         val store = historyStore ?: return
         if (disposed.get()) return
-        val content = logs[taskId]?.let { synchronized(it) { it.toString() } } ?: return
-        if (content.isEmpty()) return
-        runCatching {
+        if (!dirtyLogTaskIds.contains(taskId)) return
+        if (!logPersistScheduled.add(taskId)) return
+        val submitted = runCatching {
             persistenceExecutor.execute {
-                runCatching { store.saveLog(taskId, content) }
+                try {
+                    while (!disposed.get() && dirtyLogTaskIds.remove(taskId)) {
+                        val content = logs[taskId]?.let { synchronized(it) { it.toString() } }.orEmpty()
+                        if (content.isNotEmpty()) {
+                            runCatching { store.saveLog(taskId, content) }
+                        }
+                    }
+                } finally {
+                    logPersistScheduled.remove(taskId)
+                    if (!disposed.get() && dirtyLogTaskIds.contains(taskId)) {
+                        persistLogAsync(taskId)
+                    }
+                }
             }
+        }.isSuccess
+        if (!submitted) {
+            logPersistScheduled.remove(taskId)
         }
     }
 
     private fun notifyTasksChanged() {
         val snapshot = listTasks()
-        persistTasksAsync(snapshot)
+        persistTasksAsync()
+        notifyListenersOnly(snapshot)
+    }
+
+    private fun notifyListenersOnly(snapshot: List<TaskRecord>) {
         for (l in listeners) {
             runCatching { l.onTasksChanged(snapshot) }
         }
     }
 
     private fun appendLog(taskId: String, chunk: String) {
-        val sb = logs.computeIfAbsent(taskId) {
+        if (chunk.isEmpty()) return
+        var sb = logs[taskId]
+        if (sb == null) {
+            // Load persisted log outside the map lock so disk I/O never stalls concurrent map accesses.
             val persisted = historyStore?.loadLog(taskId).orEmpty()
-            StringBuilder(persisted)
+            val created = StringBuilder(persisted)
+            sb = logs.putIfAbsent(taskId, created) ?: created
         }
         synchronized(sb) {
-            if (sb.length > 200_000) sb.delete(0, 100_000)
-            sb.append(chunk)
+            if (chunk.length >= MAX_IN_MEMORY_LOG_CHARS) {
+                sb.setLength(0)
+                sb.append(chunk, chunk.length - TRIMMED_IN_MEMORY_LOG_CHARS, chunk.length)
+            } else {
+                sb.append(chunk)
+                if (sb.length > MAX_IN_MEMORY_LOG_CHARS) {
+                    sb.delete(0, sb.length - TRIMMED_IN_MEMORY_LOG_CHARS)
+                }
+            }
         }
+        dirtyLogTaskIds.add(taskId)
         for (l in listeners) {
             runCatching { l.onLogAppended(taskId, chunk) }
         }
@@ -1220,19 +1387,28 @@ class HubCoordinatorService(
         persistenceExecutor.shutdown()
         runCatching { persistenceExecutor.awaitTermination(1, TimeUnit.SECONDS) }
         historyStore?.let { store ->
-            for ((taskId, sb) in logs) {
+            for (taskId in dirtyLogTaskIds.toList()) {
+                dirtyLogTaskIds.remove(taskId)
+                val sb = logs[taskId] ?: continue
                 val text = synchronized(sb) { sb.toString() }
                 if (text.isNotEmpty()) {
                     runCatching { store.saveLog(taskId, text) }
                 }
             }
-            runCatching { store.saveTasks(listTasks()) }
+            if (tasksDirty.getAndSet(false)) {
+                runCatching { store.saveTasks(listTasks()) }
+            }
         }
     }
 
     companion object {
         private const val MAX_PARALLEL_WORKERS = 3
         private const val MAX_ACTIVE_TASKS = 8
+        private const val MAX_IN_MEMORY_TASKS = 50
+        private const val MAX_IN_MEMORY_LOG_CHARS = 200_000
+        private const val TRIMMED_IN_MEMORY_LOG_CHARS = 100_000
+        private const val MAX_IN_MEMORY_SUMMARY_CHARS = 20_000
+        private const val MAX_IN_MEMORY_ERROR_CHARS = 4_000
         private const val MAX_REVISIONS_PER_TASK = 5
         private const val MAX_DISPATCHES_PER_SESSION = 15
         private const val MAX_TITLE_LENGTH = 500

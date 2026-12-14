@@ -355,4 +355,26 @@ class AcpStdioClientTest {
             assertTrue(seenIds[0] != seenIds[1], "Expected unique plugin-owned requestIds, got: $seenIds")
         }
     }
+
+    @Test
+    fun `BoundedLineReader handles chunk boundaries, split CRLF, oversized skips, and trailing EOF`() {
+        val oversized = "Z".repeat(45)
+        val input = "123456789012345\r\n" +
+            "second line across chunks\n" +
+            "$oversized\n" +
+            "after-oversized\r\n" +
+            "final-no-newline"
+        val reader = AcpStdioClient.BoundedLineReader(
+            reader = java.io.StringReader(input),
+            maxChars = 30,
+            bufSize = 16,
+        )
+
+        assertEquals("123456789012345", reader.readLine())
+        assertEquals("second line across chunks", reader.readLine())
+        assertEquals(null, reader.readLine())
+        assertEquals("after-oversized", reader.readLine())
+        assertEquals("final-no-newline", reader.readLine())
+        assertTrue(reader.readLine() === AcpStdioClient.EOF_SENTINEL)
+    }
 }

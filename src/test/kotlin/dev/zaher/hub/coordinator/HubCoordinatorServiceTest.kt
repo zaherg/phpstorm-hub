@@ -934,6 +934,77 @@ class HubCoordinatorServiceTest {
         }
     }
 
+    @Test
+    fun `finishSession stops multiple SIGTERM-ignoring executors concurrently`(@TempDir tmp: Path) {
+        val repo = initSimpleRepo(tmp.resolve("parallel-stop-repo"))
+        val stubbornScript = tmp.resolve("stubborn-acp.sh")
+        Files.writeString(
+            stubbornScript,
+            """
+            #!/bin/sh
+            trap '' TERM
+            while IFS= read -r line; do
+              id=${'$'}(printf '%s' "${'$'}line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+              case "${'$'}line" in
+                *'"method":"initialize"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/new"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"stubborn-1","configOptions":[]}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/prompt"'*)
+                  sleep 30
+                  ;;
+              esac
+            done
+            """.trimIndent() + "\n",
+        )
+        Files.setPosixFilePermissions(stubbornScript, PosixFilePermissions.fromString("rwxr-xr-x"))
+        val fakeAgent = createFakeAgent("acp.registry.stubborn", "Stubborn ACP", stubbornScript)
+
+        val coordinator = HubCoordinatorService(
+            project = null,
+            repoRootProvider = { repo },
+            configProvider = {
+                Triple(
+                    ExecutorProfile(agentId = fakeAgent.id, modelId = null, modeId = null, thoughtLevel = null, maxParallelExecutors = 3),
+                    WorktreeBootstrapConfig(enabled = false, pathsToClone = emptyList()),
+                    ApprovalPolicy.AUTO_APPROVE_WORKTREE_EDITS,
+                )
+            },
+            agentResolver = { fakeAgent },
+            worktreeManager = HubWorktreeManager(notifyVfs = false),
+        )
+
+        try {
+            val t1 = coordinator.dispatchTask("Stubborn 1", "Wait")
+            val t2 = coordinator.dispatchTask("Stubborn 2", "Wait")
+            val t3 = coordinator.dispatchTask("Stubborn 3", "Wait")
+            assertTrue(
+                waitUntil(10_000) {
+                    coordinator.getTask(t1.taskId)?.acpSessionId != null &&
+                        coordinator.getTask(t2.taskId)?.acpSessionId != null &&
+                        coordinator.getTask(t3.taskId)?.acpSessionId != null
+                },
+            )
+
+            // Three SIGTERM-ignoring executors take >=4.5s sequentially (1.5s grace each),
+            // but concurrent shutdown finishes around one grace period.
+            val startNanos = System.nanoTime()
+            val after = coordinator.finishSession(resetDispatchBudget = true)
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)
+
+            assertEquals(3, after.size)
+            assertTrue(after.all { it.state == TaskState.CANCELLED })
+            assertTrue(
+                elapsedMs < 3_800,
+                "Expected parallel finishSession to finish well below sequential 4500ms, took ${elapsedMs}ms",
+            )
+        } finally {
+            coordinator.dispose()
+        }
+    }
+
     private fun initSimpleRepo(repo: Path): Path {
         Files.createDirectories(repo)
         runGit(repo, "init", "-b", "main")

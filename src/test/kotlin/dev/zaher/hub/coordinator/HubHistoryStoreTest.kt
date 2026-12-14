@@ -12,11 +12,13 @@ import dev.zaher.hub.domain.WorktreeBootstrapConfig
 import dev.zaher.hub.git.HubWorktreeManager
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermissions
 
 class HubHistoryStoreTest {
@@ -177,6 +179,159 @@ class HubHistoryStoreTest {
             second.dispose()
         }
     }
+
+    @Test
+    fun `prunes orphan logs only on first save or when persisted task ids shrink`(@TempDir tmp: Path) {
+        val historyDir = tmp.resolve("prune-history")
+        val logsDir = historyDir.resolve("logs")
+        Files.createDirectories(logsDir)
+        val store = HubHistoryStore(historyDir)
+
+        val t1 = sampleTask("t-keep1", tmp, updatedAt = 100L)
+        val t2 = sampleTask("t-keep2", tmp, updatedAt = 200L)
+        val stray1 = logsDir.resolve("t-stray1.log").also { Files.writeString(it, "old") }
+        store.saveLog(t1.taskId, "log1")
+        store.saveLog(t2.taskId, "log2")
+
+        // First save prunes stray1.
+        store.saveTasks(listOf(t1, t2))
+        assertFalse(Files.exists(stray1))
+        assertTrue(Files.exists(logsDir.resolve("t-keep1.log")))
+
+        // Saving the same IDs skips directory scanning.
+        val stray2 = logsDir.resolve("t-stray2.log").also { Files.writeString(it, "extra") }
+        store.saveTasks(listOf(t1, t2))
+        assertTrue(Files.exists(stray2), "Expected unchanged task ID set to skip redundant log directory scan")
+
+        // Dropping t1 triggers pruning of both t1.log and stray2.
+        store.saveTasks(listOf(t2))
+        assertFalse(Files.exists(logsDir.resolve("t-keep1.log")))
+        assertFalse(Files.exists(stray2))
+        assertTrue(Files.exists(logsDir.resolve("t-keep2.log")))
+    }
+
+    @Test
+    fun `getCachedLog avoids disk read before getLog, dispose skips untouched logs, and in-memory tasks stay bounded at 50`(@TempDir tmp: Path) {
+        val repo = tmp.resolve("evict-repo")
+        Files.createDirectories(repo)
+        runGit(repo, "init", "-b", "main")
+        runGit(repo, "config", "user.email", "test@example.com")
+        runGit(repo, "config", "user.name", "Test")
+        Files.writeString(repo.resolve("App.php"), "<?php\n")
+        runGit(repo, "add", "App.php")
+        runGit(repo, "commit", "-m", "initial")
+
+        val historyDir = tmp.resolve("evict-history")
+        val store = HubHistoryStore(historyDir)
+        val seedTasks = (1..50).map { i ->
+            sampleTask(
+                taskId = "t-seed-$i",
+                tmp = tmp,
+                state = TaskState.APPROVED,
+                worktreeCleaned = true,
+                createdAt = i.toLong() * 10L,
+                updatedAt = i.toLong() * 10L,
+            )
+        }
+        store.saveTasks(seedTasks)
+        store.saveLog("t-seed-50", "Persisted untouched log")
+        val untouchedLogPath = historyDir.resolve("logs/t-seed-50.log")
+        val oldTime = FileTime.fromMillis(1_700_000_000_000L)
+        Files.setLastModifiedTime(untouchedLogPath, oldTime)
+
+        val bigSummary = "S".repeat(30_000)
+        val mockScript = tmp.resolve("mock-big-summary.sh")
+        Files.writeString(
+            mockScript,
+            """
+            #!/bin/sh
+            while IFS= read -r line; do
+              id=${'$'}(printf '%s' "${'$'}line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+              case "${'$'}line" in
+                *'"method":"initialize"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/new"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"big-sess","configOptions":[]}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/prompt"'*)
+                  printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"big-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$bigSummary"
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "${'$'}id"
+                  ;;
+              esac
+            done
+            """.trimIndent() + "\n",
+        )
+        Files.setPosixFilePermissions(mockScript, PosixFilePermissions.fromString("rwxr-xr-x"))
+        val fakeAgent = DiscoveredAgent(
+            id = "acp.registry.big",
+            displayName = "Big ACP",
+            version = "1.0.0",
+            source = "Test",
+            authMode = AgentAuthMode.MANAGED_EXTERNALLY,
+            launchSpec = AgentLaunchSpec.Binary(mockScript),
+        )
+
+        val coordinator = HubCoordinatorService(
+            project = null,
+            repoRootProvider = { repo },
+            configProvider = {
+                Triple(
+                    ExecutorProfile(fakeAgent.id, null, null, null, 2),
+                    WorktreeBootstrapConfig(enabled = false, pathsToClone = emptyList()),
+                    ApprovalPolicy.AUTO_APPROVE_WORKTREE_EDITS,
+                )
+            },
+            agentResolver = { fakeAgent },
+            worktreeManager = HubWorktreeManager(notifyVfs = false),
+            historyStore = store,
+        )
+
+        try {
+            // Unloaded persisted log must return null from getCachedLog until loaded via getLog.
+            assertNull(coordinator.getCachedLog("t-seed-50"))
+            assertEquals("Persisted untouched log", coordinator.getLog("t-seed-50"))
+            assertEquals("Persisted untouched log", coordinator.getCachedLog("t-seed-50"))
+
+            val dispatched = coordinator.dispatchTask("Big summary task", "Emit large text")
+            val (status, reports) = coordinator.awaitReports(listOf(dispatched.taskId), timeoutSeconds = 15)
+            assertEquals("done", status)
+            val completed = reports.single()
+            assertEquals(20_000, completed.summary?.length)
+
+            // Evicted oldest terminal task to keep total bounded at 50.
+            assertEquals(50, coordinator.listTasks().size)
+            assertNull(coordinator.getTask("t-seed-1"))
+            assertTrue(coordinator.getTask(dispatched.taskId) != null)
+        } finally {
+            coordinator.dispose()
+        }
+
+        // dispose() must not rewrite the untouched log file that was only read into cache.
+        assertEquals(oldTime, Files.getLastModifiedTime(untouchedLogPath))
+    }
+
+    private fun sampleTask(
+        taskId: String,
+        tmp: Path,
+        state: TaskState = TaskState.COMPLETED,
+        worktreeCleaned: Boolean = true,
+        createdAt: Long = 100L,
+        updatedAt: Long = createdAt,
+    ): TaskRecord = TaskRecord(
+        taskId = taskId,
+        title = "Task $taskId",
+        instructions = "Work",
+        state = state,
+        revision = 1,
+        branchName = "hub/$taskId",
+        worktreePath = tmp.resolve(taskId),
+        agentId = "acp.registry.mock",
+        modelId = null,
+        worktreeCleaned = worktreeCleaned,
+        createdAtMs = createdAt,
+        updatedAtMs = updatedAt,
+    )
 
     private fun runGit(cwd: Path, vararg args: String) {
         val proc = ProcessBuilder(listOf("git", "-C", cwd.toString()) + args)

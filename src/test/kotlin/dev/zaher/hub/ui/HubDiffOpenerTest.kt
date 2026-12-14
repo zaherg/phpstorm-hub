@@ -131,6 +131,72 @@ class HubDiffOpenerTest {
         }
     }
 
+    @Test
+    fun `batched loadDiffFilePairs handles 50 tracked files, renames, deletes, untracked, binary, oversized, and traversal safely`(@TempDir tmp: Path) {
+        val repo = initGitRepo(tmp.resolve("batch-50-repo"))
+        val count = 50
+        for (i in 0 until count) {
+            Files.writeString(repo.resolve("mod-$i.php"), "<?php // base $i\n")
+        }
+        Files.writeString(repo.resolve("before-rename.php"), "<?php // rename before\n")
+        Files.writeString(repo.resolve("deleted.php"), "<?php // will be deleted\n")
+        Files.write(repo.resolve("asset.bin"), byteArrayOf(0x01, 0x00, 0x02, 0x03))
+        Files.write(repo.resolve("big-base.txt"), ByteArray(HubDiffOpener.MAX_DIFF_BYTES + 256) { 'B'.code.toByte() })
+        runGit(repo, "add", ".")
+        runGit(repo, "commit", "-m", "base commit")
+
+        for (i in 0 until count) {
+            Files.writeString(repo.resolve("mod-$i.php"), "<?php // updated $i\n")
+        }
+        runGit(repo, "mv", "before-rename.php", "after-rename.php")
+        Files.writeString(repo.resolve("after-rename.php"), "<?php // rename after\n")
+        Files.delete(repo.resolve("deleted.php"))
+        Files.write(repo.resolve("asset.bin"), byteArrayOf(0x01, 0x00, 0x09))
+        Files.writeString(repo.resolve("big-base.txt"), "small now\n")
+        Files.writeString(repo.resolve("brand-new.php"), "<?php // untracked\n")
+
+        val files = buildList {
+            for (i in 0 until count) add(ChangedFile("mod-$i.php"))
+            add(ChangedFile(path = "after-rename.php", oldPath = "before-rename.php"))
+            add(ChangedFile("deleted.php"))
+            add(ChangedFile("asset.bin"))
+            add(ChangedFile("big-base.txt"))
+            add(ChangedFile("brand-new.php", isUntracked = true))
+            add(ChangedFile("../escape.txt"))
+        }
+
+        val pairs = HubDiffOpener.loadDiffFilePairs(repo, "HEAD", files)
+        assertEquals(files.size, pairs.size)
+        for (i in 0 until count) {
+            assertEquals("<?php // base $i\n", pairs[i].beforeText)
+            assertEquals("<?php // updated $i\n", pairs[i].afterText)
+        }
+
+        val renamed = pairs[count]
+        assertEquals("<?php // rename before\n", renamed.beforeText)
+        assertEquals("<?php // rename after\n", renamed.afterText)
+
+        val deleted = pairs[count + 1]
+        assertEquals("<?php // will be deleted\n", deleted.beforeText)
+        assertEquals("", deleted.afterText)
+
+        val binary = pairs[count + 2]
+        assertTrue(binary.beforeText.startsWith("[Binary file,"), "Actual beforeText: ${binary.beforeText}")
+        assertTrue(binary.afterText.startsWith("[Binary file,"), "Actual afterText: ${binary.afterText}")
+
+        val oversized = pairs[count + 3]
+        assertTrue(oversized.beforeText.contains("too large", ignoreCase = true), "Actual beforeText: ${oversized.beforeText}")
+        assertEquals("small now\n", oversized.afterText)
+
+        val untracked = pairs[count + 4]
+        assertEquals("", untracked.beforeText)
+        assertEquals("<?php // untracked\n", untracked.afterText)
+
+        val traversal = pairs[count + 5]
+        assertEquals("", traversal.beforeText)
+        assertEquals("", traversal.afterText)
+    }
+
     private fun initGitRepo(repo: Path): Path {
         Files.createDirectories(repo)
         runGit(repo, "init", "-b", "main")

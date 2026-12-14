@@ -19,14 +19,17 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
 
 @Service(Service.Level.APP)
 class AcpDiscoveryService {
     private val log = logger<AcpDiscoveryService>()
-    private val cache = ConcurrentHashMap<CacheKey, CacheEntry>()
+    private val cacheLock = Any()
+    private val cache = object : LinkedHashMap<CacheKey, CacheEntry>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<CacheKey, CacheEntry>?): Boolean =
+            size > MAX_CACHE_ENTRIES
+    }
 
     private data class CacheKey(
         val configDir: Path,
@@ -76,7 +79,7 @@ class AcpDiscoveryService {
         val key = CacheKey(configDir, systemDir, userHome, customAgents, platformKey, systemPathEnv)
         val fingerprint = computeFingerprint(installedJson, xmlPath, airAcpJson, legacyAcpJson, cacheAgentsDir)
         if (!forceRefresh) {
-            val cached = cache[key]
+            val cached = synchronized(cacheLock) { cache[key] }
             if (cached != null && cached.fingerprint == fingerprint) {
                 return cached.agents
             }
@@ -108,9 +111,13 @@ class AcpDiscoveryService {
         }
 
         val list = discovered.values.toList()
-        cache[key] = CacheEntry(fingerprint, list)
+        synchronized(cacheLock) {
+            cache[key] = CacheEntry(fingerprint, list)
+        }
         return list
     }
+
+    internal fun cacheSize(): Int = synchronized(cacheLock) { cache.size }
 
     private fun computeFingerprint(vararg paths: Path?): List<Long> =
         paths.map { p ->
@@ -297,7 +304,7 @@ class AcpDiscoveryService {
         return directBin
     }
 
-    private fun isNodeJsScript(path: Path): Boolean {
+    internal fun isNodeJsScript(path: Path): Boolean {
         val fileNames = listOfNotNull(
             path.fileName?.toString()?.lowercase(),
             runCatching { path.toRealPath().fileName?.toString()?.lowercase() }.getOrNull(),
@@ -305,11 +312,21 @@ class AcpDiscoveryService {
         if (fileNames.any { it.endsWith(".js") || it.endsWith(".mjs") || it.endsWith(".cjs") }) {
             return true
         }
-        val firstLine = runCatching {
-            Files.newBufferedReader(path, StandardCharsets.UTF_8).use { it.readLine() }
+        val headerBytes = runCatching {
+            Files.newInputStream(path).use { it.readNBytes(MAX_SHEBANG_BYTES) }
         }.getOrNull() ?: return false
-        if (!firstLine.startsWith("#!")) return false
-        val shebangTokens = firstLine.substring(2).trim().lowercase().split(WHITESPACE)
+        if (headerBytes.size < 2 || headerBytes[0] != '#'.code.toByte() || headerBytes[1] != '!'.code.toByte()) {
+            return false
+        }
+        var lineEnd = headerBytes.size
+        for (i in 2 until headerBytes.size) {
+            if (headerBytes[i] == '\n'.code.toByte() || headerBytes[i] == '\r'.code.toByte()) {
+                lineEnd = i
+                break
+            }
+        }
+        val firstLine = String(headerBytes, 2, lineEnd - 2, StandardCharsets.UTF_8)
+        val shebangTokens = firstLine.trim().lowercase().split(WHITESPACE)
         return shebangTokens.any { token ->
             token == "node" || token.endsWith("/node") || token.endsWith("\\node") || token == "node.exe"
         }
@@ -390,7 +407,8 @@ class AcpDiscoveryService {
         return findExecutableOnPath(command, systemPathEnv)
     }
 
-    private fun findExecutableOnPath(command: String, pathEnv: String): Path? {
+    internal fun findExecutableOnPath(command: String, pathEnv: String): Path? {
+        if (isUnsafePathSegment(command)) return null
         for (dir in pathEnv.split(File.pathSeparatorChar)) {
             if (dir.isBlank()) continue
             val dirPath = runCatching { Path.of(dir) }.getOrNull() ?: continue
@@ -503,6 +521,8 @@ class AcpDiscoveryService {
     )
 
     companion object {
+        internal const val MAX_CACHE_ENTRIES = 32
+        private const val MAX_SHEBANG_BYTES = 256
         private val NON_ALNUM = Regex("[^a-z0-9]+")
         private val WHITESPACE = Regex("\\s+")
 

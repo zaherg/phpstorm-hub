@@ -161,4 +161,49 @@ class HubSettingsStateTest {
         assertFalse(projectB.state.useProjectOverrides)
         assertEquals("", projectB.state.config.postCreateCommand)
     }
+
+    @Test
+    fun `effectiveConfig and project overrides store return defensive copies and survive concurrent reads and writes`() {
+        val appSettings = HubAppSettings()
+        appSettings.loadState(HubConfigData(executorAgentId = "app-agent", maxParallelExecutors = 2))
+        val sharedStore = HubProjectOverridesStore()
+        val projectSettings = HubProjectSettings("proj-defensive") { sharedStore }
+
+        // Mutating effectiveConfig() snapshot must not mutate backing app settings.
+        val snapFromApp = projectSettings.effectiveConfig { appSettings.snapshot() }
+        snapFromApp.executorAgentId = "tampered"
+        assertEquals("app-agent", appSettings.snapshot().executorAgentId)
+
+        // Mutating effectiveConfig() or projectSettings.state must not mutate backing project override store.
+        projectSettings.saveProjectOverrides(true, HubConfigData(executorAgentId = "proj-agent", maxParallelExecutors = 3))
+        val snapFromProj = projectSettings.effectiveConfig { appSettings.snapshot() }
+        snapFromProj.executorAgentId = "tampered-proj"
+        projectSettings.state.config.executorAgentId = "tampered-state"
+        assertEquals("proj-agent", projectSettings.effectiveConfig { appSettings.snapshot() }.executorAgentId)
+
+        // Concurrent saves, reads, and XML getState snapshots must not throw ConcurrentModificationException.
+        val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+        val threads = (0 until 8).map { tid ->
+            Thread {
+                runCatching {
+                    repeat(200) { iter ->
+                        val key = "proj-${(tid + iter) % 16}"
+                        sharedStore.save(
+                            key,
+                            HubProjectConfigData(
+                                useProjectOverrides = iter % 2 == 0,
+                                config = HubConfigData(executorAgentId = "agent-$tid-$iter"),
+                            ),
+                        )
+                        sharedStore.getOrDefault(key).config.executorAgentId
+                        val stateCopy = sharedStore.getState()
+                        stateCopy.projects.values.forEach { it.config.executorAgentId }
+                    }
+                }.onFailure { errors.add(it) }
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(10_000) }
+        assertTrue(errors.isEmpty(), "Expected zero concurrency errors, got: $errors")
+    }
 }

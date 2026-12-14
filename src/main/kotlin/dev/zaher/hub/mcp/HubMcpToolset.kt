@@ -173,7 +173,18 @@ class HubMcpToolset internal constructor(
     }
 }
 
-private fun TaskRecord.toJson(): JsonObject = buildJsonObject {
+internal const val MAX_MCP_FILES_CHANGED = 200
+internal const val MAX_MCP_SUMMARY_CHARS = 8_000
+internal const val MAX_MCP_ERROR_CHARS = 4_000
+private const val TRUNCATION_SUFFIX = "... [truncated]"
+
+private fun capMcpText(text: String, maxChars: Int): String {
+    if (text.length <= maxChars) return text
+    val prefixLen = (maxChars - TRUNCATION_SUFFIX.length).coerceAtLeast(0)
+    return text.substring(0, prefixLen) + TRUNCATION_SUFFIX
+}
+
+internal fun TaskRecord.toJson(): JsonObject = buildJsonObject {
     put("taskId", taskId)
     put("title", title)
     sessionTitle?.let { put("sessionTitle", it) }
@@ -184,12 +195,18 @@ private fun TaskRecord.toJson(): JsonObject = buildJsonObject {
     put("agentId", agentId)
     modelId?.let { put("modelId", it) }
     lastCommitHash?.let { put("commitHash", it) }
+    val truncatedFiles = filesChanged.size > MAX_MCP_FILES_CHANGED
+    val emittedFiles = if (truncatedFiles) filesChanged.take(MAX_MCP_FILES_CHANGED) else filesChanged
     put("filesChanged", buildJsonArray {
-        for (f in filesChanged) add(JsonPrimitive(f))
+        for (f in emittedFiles) add(JsonPrimitive(f))
     })
+    if (truncatedFiles) {
+        put("filesChangedTruncated", true)
+        put("totalFilesChanged", filesChanged.size)
+    }
     put("hasUncommittedChanges", hasUncommittedChanges)
     put("worktreeCleaned", worktreeCleaned)
-    summary?.let { put("summary", it) }
-    errorMessage?.let { put("error", it) }
-    pendingPermission?.let { put("pendingPermission", it.title) }
+    summary?.let { put("summary", capMcpText(it, MAX_MCP_SUMMARY_CHARS)) }
+    errorMessage?.let { put("error", capMcpText(it, MAX_MCP_ERROR_CHARS)) }
+    pendingPermission?.let { put("pendingPermission", capMcpText(it.title, 500)) }
 }

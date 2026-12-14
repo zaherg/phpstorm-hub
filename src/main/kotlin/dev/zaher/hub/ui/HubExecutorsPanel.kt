@@ -17,6 +17,7 @@ import com.intellij.ui.components.JBTextArea
 import com.intellij.util.ui.WrapLayout
 import dev.zaher.hub.coordinator.HubCoordinatorService
 import dev.zaher.hub.coordinator.HubStateListener
+import dev.zaher.hub.domain.PendingPermission
 import dev.zaher.hub.domain.TaskRecord
 import dev.zaher.hub.domain.TaskState
 import dev.zaher.hub.settings.HubConfigurable
@@ -32,9 +33,9 @@ import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.swing.BorderFactory
 import javax.swing.BoxLayout
@@ -48,6 +49,7 @@ import javax.swing.JList
 import javax.swing.JPanel
 import javax.swing.ListSelectionModel
 import javax.swing.ScrollPaneConstants
+import javax.swing.SwingUtilities
 import javax.swing.Timer
 import javax.swing.UIManager
 import javax.swing.event.DocumentEvent
@@ -121,16 +123,27 @@ class HubExecutorsPanel(private val project: Project) : JPanel(BorderLayout()), 
     }
 
     private val selectedTaskId = AtomicReference<String?>(null)
-    private val pendingLogChunks = ConcurrentLinkedQueue<String>()
+    private val pendingLogChunks = BoundedLogChunkQueue(MAX_PENDING_LOG_CHARS)
+    private val logFlushScheduled = AtomicBoolean(false)
+    private val logLoadGeneration = AtomicLong(0)
     private val cachedOrphanCount = AtomicInteger(0)
     private val disposed = AtomicBoolean(false)
     private val refreshPending = AtomicBoolean(false)
     private var suppressSelectionEvents = false
     private var suppressForceCleanEvents = false
+    private var logLoading = false
+    private var lastRenderedRows: List<TaskListRow>? = null
+    private var renderedPermissionKey: Pair<String, PendingPermission>? = null
 
-    private val logFlushTimer = Timer(50) {
+    private val logFlushTimer = Timer(LOG_FLUSH_DELAY_MS) {
         flushPendingLogChunks()
-    }.apply { start() }
+    }.apply { isRepeats = false }
+
+    private val searchDebounceTimer = Timer(SEARCH_DEBOUNCE_MS) {
+        if (!disposed.get() && !project.isDisposed) {
+            rebuildTaskListFromCache()
+        }
+    }.apply { isRepeats = false }
 
     init {
         taskList.selectionMode = ListSelectionModel.SINGLE_SELECTION
@@ -196,7 +209,7 @@ class HubExecutorsPanel(private val project: Project) : JPanel(BorderLayout()), 
         }
         searchField.addDocumentListener(object : DocumentAdapter() {
             override fun textChanged(e: DocumentEvent) {
-                rebuildTaskListFromCache()
+                searchDebounceTimer.restart()
             }
         })
 
@@ -451,6 +464,27 @@ class HubExecutorsPanel(private val project: Project) : JPanel(BorderLayout()), 
         if (disposed.get()) return
         if (selectedTaskId.get() == taskId) {
             pendingLogChunks.offer(chunk)
+            scheduleLogFlush()
+        }
+    }
+
+    private fun scheduleLogFlush() {
+        if (disposed.get()) return
+        if (!logFlushScheduled.compareAndSet(false, true)) return
+        if (SwingUtilities.isEventDispatchThread()) {
+            if (disposed.get() || project.isDisposed) {
+                logFlushScheduled.set(false)
+                return
+            }
+            logFlushTimer.restart()
+        } else {
+            ApplicationManager.getApplication().invokeLater({
+                if (disposed.get() || project.isDisposed) {
+                    logFlushScheduled.set(false)
+                    return@invokeLater
+                }
+                logFlushTimer.restart()
+            }, ModalityState.any())
         }
     }
 
@@ -465,29 +499,34 @@ class HubExecutorsPanel(private val project: Project) : JPanel(BorderLayout()), 
         val rows = buildTaskListRows(cachedTasks, query, collapsedGroups)
         taskList.emptyText.text = if (query.isNotBlank()) "No matching Hub tasks" else "No Hub tasks yet"
 
-        suppressSelectionEvents = true
-        try {
-            listModel.clear()
-            for (r in rows) listModel.addElement(r)
+        if (rows != lastRenderedRows) {
+            lastRenderedRows = rows
+            suppressSelectionEvents = true
+            try {
+                listModel.clear()
+                if (rows.isNotEmpty()) {
+                    listModel.addAll(rows)
+                }
 
-            val taskIndices = rows.mapIndexedNotNull { idx, row ->
-                if (row is TaskListRow.TaskItem) idx to row.task.taskId else null
-            }
-            val newIdx = when {
-                prevSelectedId != null -> taskIndices.firstOrNull { it.second == prevSelectedId }?.first
-                    ?: taskIndices.firstOrNull()?.first
-                    ?: -1
-                taskIndices.isNotEmpty() -> taskIndices.first().first
-                else -> -1
-            }
+                val taskIndices = rows.mapIndexedNotNull { idx, row ->
+                    if (row is TaskListRow.TaskItem) idx to row.task.taskId else null
+                }
+                val newIdx = when {
+                    prevSelectedId != null -> taskIndices.firstOrNull { it.second == prevSelectedId }?.first
+                        ?: taskIndices.firstOrNull()?.first
+                        ?: -1
+                    taskIndices.isNotEmpty() -> taskIndices.first().first
+                    else -> -1
+                }
 
-            if (newIdx >= 0) {
-                taskList.selectedIndex = newIdx
-            } else {
-                taskList.clearSelection()
+                if (newIdx >= 0) {
+                    taskList.selectedIndex = newIdx
+                } else {
+                    taskList.clearSelection()
+                }
+            } finally {
+                suppressSelectionEvents = false
             }
-        } finally {
-            suppressSelectionEvents = false
         }
 
         val visibleSelectedId = (taskList.selectedValue as? TaskListRow.TaskItem)?.task?.taskId
@@ -603,68 +642,108 @@ class HubExecutorsPanel(private val project: Project) : JPanel(BorderLayout()), 
         metadataPanel.parent?.revalidate()
         metadataPanel.repaint()
 
-        permissionButtonsBar.removeAll()
         val perm = task?.pendingPermission
-        if (task != null && perm != null) {
-            val kindTag = perm.kind?.takeIf { it.isNotBlank() }?.let { " [$it]" }.orEmpty()
-            val detailSuffix = perm.details?.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
-            permissionPromptArea.text = "Approval needed$kindTag: ${perm.title}$detailSuffix"
-            val buttons = mutableListOf<JButton>()
-            val disableAll = { buttons.forEach { it.isEnabled = false } }
-            for (opt in perm.options) {
-                val optKindSuffix = opt.kind?.takeIf { it.isNotBlank() && !opt.name.contains(it, ignoreCase = true) }
-                    ?.let { " ($it)" }
-                    .orEmpty()
-                val btn = JButton("${opt.name}$optKindSuffix").disableHtml().apply {
+        val nextPermissionKey = if (task != null && perm != null) task.taskId to perm else null
+        if (nextPermissionKey != renderedPermissionKey) {
+            renderedPermissionKey = nextPermissionKey
+            permissionButtonsBar.removeAll()
+            if (task != null && perm != null) {
+                val kindTag = perm.kind?.takeIf { it.isNotBlank() }?.let { " [$it]" }.orEmpty()
+                val detailSuffix = perm.details?.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
+                permissionPromptArea.text = "Approval needed$kindTag: ${perm.title}$detailSuffix"
+                val buttons = mutableListOf<JButton>()
+                val disableAll = { buttons.forEach { it.isEnabled = false } }
+                for (opt in perm.options) {
+                    val optKindSuffix = opt.kind?.takeIf { it.isNotBlank() && !opt.name.contains(it, ignoreCase = true) }
+                        ?.let { " ($it)" }
+                        .orEmpty()
+                    val btn = JButton("${opt.name}$optKindSuffix").disableHtml().apply {
+                        addActionListener {
+                            disableAll()
+                            coordinator.resolvePermission(task.taskId, opt.optionId, expectedRequestId = perm.requestId)
+                        }
+                    }
+                    buttons.add(btn)
+                    permissionButtonsBar.add(btn)
+                }
+                val denyBtn = JButton("Deny").disableHtml().apply {
                     addActionListener {
                         disableAll()
-                        coordinator.resolvePermission(task.taskId, opt.optionId, expectedRequestId = perm.requestId)
+                        coordinator.resolvePermission(task.taskId, null, expectedRequestId = perm.requestId)
                     }
                 }
-                buttons.add(btn)
-                permissionButtonsBar.add(btn)
+                buttons.add(denyBtn)
+                permissionButtonsBar.add(denyBtn)
+                permissionBar.isVisible = true
+            } else {
+                permissionPromptArea.text = ""
+                permissionBar.isVisible = false
             }
-            val denyBtn = JButton("Deny").disableHtml().apply {
-                addActionListener {
-                    disableAll()
-                    coordinator.resolvePermission(task.taskId, null, expectedRequestId = perm.requestId)
-                }
-            }
-            buttons.add(denyBtn)
-            permissionButtonsBar.add(denyBtn)
-            permissionBar.isVisible = true
-        } else {
-            permissionPromptArea.text = ""
-            permissionBar.isVisible = false
+            permissionButtonsBar.revalidate()
+            permissionBar.revalidate()
+            permissionBar.parent?.revalidate()
+            permissionBar.repaint()
         }
-        permissionButtonsBar.revalidate()
-        permissionBar.revalidate()
-        permissionBar.parent?.revalidate()
-        permissionBar.repaint()
 
         if (reloadFullLog || task == null) {
             pendingLogChunks.clear()
-            logArea.text = if (task != null) {
-                coordinator.getLog(task.taskId)
+            val gen = logLoadGeneration.incrementAndGet()
+            if (task == null) {
+                logLoading = false
+                if (logArea.text != EMPTY_LOG_TEXT) {
+                    logArea.text = EMPTY_LOG_TEXT
+                    logArea.caretPosition = logArea.document.length
+                }
             } else {
-                "No active Hub tasks. Start \$orch <goal> in PhpStorm AI Chat."
+                val cached = coordinator.getCachedLog(task.taskId)
+                if (cached != null) {
+                    logLoading = false
+                    applyFullLogText(cached)
+                } else {
+                    logLoading = true
+                    logArea.text = "Loading executor log..."
+                    logArea.caretPosition = 0
+                    val targetTaskId = task.taskId
+                    ApplicationManager.getApplication().executeOnPooledThread {
+                        if (disposed.get() || project.isDisposed || logLoadGeneration.get() != gen) {
+                            return@executeOnPooledThread
+                        }
+                        val loaded = coordinator.getLog(targetTaskId)
+                        ApplicationManager.getApplication().invokeLater({
+                            if (disposed.get() || project.isDisposed) return@invokeLater
+                            if (logLoadGeneration.get() != gen || selectedTaskId.get() != targetTaskId) {
+                                return@invokeLater
+                            }
+                            pendingLogChunks.clear()
+                            logLoading = false
+                            // Prefer the now-cached in-memory buffer so chunks appended during disk load are not lost or duplicated.
+                            val latest = coordinator.getCachedLog(targetTaskId) ?: loaded
+                            applyFullLogText(latest)
+                        }, ModalityState.any())
+                    }
+                }
             }
-            logArea.caretPosition = logArea.document.length
         }
     }
 
-    private fun flushPendingLogChunks() {
-        if (disposed.get() || project.isDisposed) return
-        if (pendingLogChunks.isEmpty()) return
-        val delta = StringBuilder()
-        while (true) {
-            val next = pendingLogChunks.poll() ?: break
-            delta.append(next)
+    private fun applyFullLogText(rawText: String) {
+        val bounded = if (rawText.length > MAX_DOC_CHARS) {
+            rawText.substring(rawText.length - TRIM_TARGET_CHARS)
+        } else {
+            rawText
         }
+        logArea.text = bounded
+        logArea.caretPosition = logArea.document.length
+    }
+
+    private fun flushPendingLogChunks() {
+        logFlushScheduled.set(false)
+        if (disposed.get() || project.isDisposed || logLoading) return
+        val (delta, hasMore) = pendingLogChunks.pollBatch(MAX_LOG_FLUSH_CHARS)
         if (delta.isEmpty()) return
 
         val stickToBottom = isScrolledNearBottom()
-        logArea.append(delta.toString())
+        logArea.append(delta)
 
         val doc = logArea.document
         if (doc.length > MAX_DOC_CHARS) {
@@ -672,6 +751,9 @@ class HubExecutorsPanel(private val project: Project) : JPanel(BorderLayout()), 
         }
         if (stickToBottom) {
             logArea.caretPosition = doc.length
+        }
+        if (hasMore || !pendingLogChunks.isEmpty()) {
+            scheduleLogFlush()
         }
     }
 
@@ -683,6 +765,8 @@ class HubExecutorsPanel(private val project: Project) : JPanel(BorderLayout()), 
     override fun dispose() {
         if (!disposed.compareAndSet(false, true)) return
         logFlushTimer.stop()
+        searchDebounceTimer.stop()
+        logLoadGeneration.incrementAndGet()
         pendingLogChunks.clear()
         coordinator.removeListener(this)
     }
@@ -694,10 +778,69 @@ class HubExecutorsPanel(private val project: Project) : JPanel(BorderLayout()), 
     companion object {
         private const val MAX_DOC_CHARS = 200_000
         private const val TRIM_TARGET_CHARS = 120_000
+        private const val MAX_PENDING_LOG_CHARS = 256_000
+        private const val MAX_LOG_FLUSH_CHARS = 32_768
+        private const val LOG_FLUSH_DELAY_MS = 32
+        private const val SEARCH_DEBOUNCE_MS = 150
+        private const val EMPTY_LOG_TEXT = "No active Hub tasks. Start \$orch <goal> in PhpStorm AI Chat."
     }
 }
 
+internal class BoundedLogChunkQueue(private val maxBufferedChars: Int) {
+    private val lock = Any()
+    private val chunks = ArrayDeque<String>()
+    private var bufferedChars = 0
+
+    fun offer(chunk: String) {
+        if (chunk.isEmpty()) return
+        synchronized(lock) {
+            if (chunk.length >= maxBufferedChars) {
+                chunks.clear()
+                chunks.addLast(chunk.substring(chunk.length - maxBufferedChars))
+                bufferedChars = maxBufferedChars
+                return
+            }
+            chunks.addLast(chunk)
+            bufferedChars += chunk.length
+            while (bufferedChars > maxBufferedChars && chunks.size > 1) {
+                bufferedChars -= chunks.removeFirst().length
+            }
+        }
+    }
+
+    fun pollBatch(maxChars: Int): Pair<String, Boolean> = synchronized(lock) {
+        if (chunks.isEmpty() || maxChars <= 0) return@synchronized "" to chunks.isNotEmpty()
+        val first = chunks.first()
+        if (first.length > maxChars) {
+            chunks.removeFirst()
+            val head = first.substring(0, maxChars)
+            val tail = first.substring(maxChars)
+            chunks.addFirst(tail)
+            bufferedChars -= maxChars
+            return@synchronized head to true
+        }
+        val sb = StringBuilder(minOf(bufferedChars, maxChars))
+        while (chunks.isNotEmpty()) {
+            val next = chunks.first()
+            if (sb.isNotEmpty() && sb.length + next.length > maxChars) break
+            chunks.removeFirst()
+            bufferedChars -= next.length
+            sb.append(next)
+        }
+        sb.toString() to chunks.isNotEmpty()
+    }
+
+    fun clear() = synchronized(lock) {
+        chunks.clear()
+        bufferedChars = 0
+    }
+
+    fun isEmpty(): Boolean = synchronized(lock) { chunks.isEmpty() }
+}
+
 internal const val DEFAULT_SESSION_GROUP = "General"
+private val SEARCH_WHITESPACE_REGEX = Regex("\\s+")
+private const val MAX_SEARCH_SUMMARY_CHARS = 2_000
 
 internal sealed interface TaskListRow {
     data class GroupHeader(
@@ -715,7 +858,7 @@ internal fun buildTaskListRows(
     rawQuery: String,
     collapsedGroups: Set<String> = emptySet(),
 ): List<TaskListRow> {
-    val tokens = rawQuery.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    val tokens = rawQuery.trim().lowercase().split(SEARCH_WHITESPACE_REGEX).filter { it.isNotEmpty() }
     val filtered = if (tokens.isEmpty()) {
         tasks
     } else {
@@ -728,7 +871,7 @@ internal fun buildTaskListRows(
                 append(task.state.name).append(' ')
                 append(task.agentId).append(' ')
                 task.modelId?.let { append(it).append(' ') }
-                task.summary?.let { append(it) }
+                task.summary?.let { append(it.take(MAX_SEARCH_SUMMARY_CHARS)) }
             }.lowercase()
             tokens.all { haystack.contains(it) }
         }

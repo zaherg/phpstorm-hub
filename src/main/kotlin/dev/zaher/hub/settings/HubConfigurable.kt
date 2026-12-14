@@ -377,8 +377,22 @@ class HubConfigurable(private val project: Project) : BoundConfigurable("Orchest
         refreshDiscoveredAgentsAsync(forceRefresh = false)
     }
 
+    override fun disposeUIResources() {
+        modelProbeDebounceTimer?.stop()
+        modelProbeDebounceTimer = null
+        probeGeneration.incrementAndGet()
+        discoveryGeneration.incrementAndGet()
+        settingsPanel = null
+        overrideCheckBox = null
+        refreshModelsButton = null
+        customAgentNameField = null
+        customAgentCommandField = null
+        customAgentArgsField = null
+        super.disposeUIResources()
+    }
+
     private fun handleOverrideToggled(useOverrides: Boolean) {
-        val source = if (useOverrides) projectSettings.state.config else appSettings.state
+        val source = if (useOverrides) projectSettings.state.config else appSettings.snapshot()
         probeGeneration.incrementAndGet()
         suppressOverrideEvents = true
         try {
@@ -410,7 +424,7 @@ class HubConfigurable(private val project: Project) : BoundConfigurable("Orchest
     }
 
     private fun currentPersistedConfig(): HubConfigData =
-        if (projectSettings.state.useProjectOverrides) projectSettings.state.config else appSettings.state
+        if (projectSettings.state.useProjectOverrides) projectSettings.state.config else appSettings.snapshot()
 
     private fun readLiveCustomAgents(): List<CustomAgentEntry> {
         val name = (customAgentNameField?.text ?: workingConfig.customAgentName).trim()
