@@ -268,4 +268,44 @@ class AcpStdioClientTest {
             assertEquals("703-rejected", result.assistantText)
         }
     }
+
+    @Test
+    fun `caps huge newline-free stderr bursts and retains recent error tail`(@TempDir tmp: Path) {
+        val script = tmp.resolve("mock-huge-stderr.sh")
+        Files.writeString(
+            script,
+            """
+            #!/bin/sh
+            while IFS= read -r line; do
+              id=${'$'}(printf '%s' "${'$'}line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+              case "${'$'}line" in
+                *'"method":"initialize"'*)
+                  dd if=/dev/zero bs=65536 count=4 2>/dev/null | tr '\0' 'E' >&2
+                  printf 'TAIL_MARKER\n' >&2
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "${'$'}id"
+                  ;;
+              esac
+            done
+            """.trimIndent() + "\n",
+        )
+        Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"))
+
+        AcpStdioClient.spawn(
+            launchSpec = AgentLaunchSpec.Binary(script),
+            cwd = tmp,
+        ).use { client ->
+            val init = client.initialize(timeoutSeconds = 10)
+            assertEquals(1, init.protocolVersion)
+            val deadline = System.currentTimeMillis() + 3_000
+            while (!client.stderrSnapshot().contains("TAIL_MARKER") && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20)
+            }
+            val stderr = client.stderrSnapshot()
+            assertTrue(stderr.contains("TAIL_MARKER"), "Expected recent stderr tail marker to be preserved")
+            assertTrue(
+                stderr.length <= 16_000,
+                "Expected stderrSnapshot to stay capped at 16000 chars, got ${stderr.length}",
+            )
+        }
+    }
 }

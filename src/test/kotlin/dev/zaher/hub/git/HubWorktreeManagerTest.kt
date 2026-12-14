@@ -308,6 +308,106 @@ class HubWorktreeManagerTest {
         manager.removeWorktree(repo, wt.worktreePath, wt.branchName)
     }
 
+    @Test
+    fun `bootstrap preserves internal vendor bin symlinks while stripping escaping, absolute, chained, and dangling symlinks`(@TempDir tmp: Path) {
+        val repo = initGitRepo(tmp.resolve("composer-symlink-app"))
+        val outsideDir = Files.createDirectories(tmp.resolve("outside-secret-dir"))
+        val outsideSecret = outsideDir.resolve("secret.txt")
+        Files.writeString(outsideSecret, "DO_NOT_TOUCH")
+
+        // Create realistic Composer vendor layout with internal vendor/bin/phpunit symlink
+        val phpunitTarget = repo.resolve("vendor/phpunit/phpunit/phpunit")
+        Files.createDirectories(phpunitTarget.parent)
+        Files.writeString(phpunitTarget, "#!/usr/bin/env php\n<?php echo 'phpunit';\n")
+        val vendorBin = Files.createDirectories(repo.resolve("vendor/bin"))
+        Files.createSymbolicLink(vendorBin.resolve("phpunit"), Path.of("../phpunit/phpunit/phpunit"))
+
+        // Add unsafe symlinks inside vendor/
+        Files.createSymbolicLink(vendorBin.resolve("rel-escape"), Path.of("../../../outside-secret-dir/secret.txt"))
+        Files.createSymbolicLink(vendorBin.resolve("abs-escape"), outsideSecret)
+        Files.createSymbolicLink(vendorBin.resolve("main-repo-escape"), phpunitTarget.toRealPath())
+        Files.createSymbolicLink(repo.resolve("vendor/evil-dir"), outsideDir)
+        Files.createSymbolicLink(vendorBin.resolve("chain-escape"), Path.of("../evil-dir/secret.txt"))
+        Files.createSymbolicLink(vendorBin.resolve("dangling"), Path.of("../missing/target"))
+
+        val wt = manager.createWorktree(
+            repoRoot = repo,
+            taskId = "task-vendor-links",
+            bootstrap = WorktreeBootstrapConfig(enabled = true, pathsToClone = listOf("vendor")),
+        )
+
+        val clonedVendor = wt.worktreePath.resolve("vendor").toRealPath()
+        val clonedPhpunitLink = wt.worktreePath.resolve("vendor/bin/phpunit")
+        assertTrue(Files.isSymbolicLink(clonedPhpunitLink), "Expected internal vendor/bin/phpunit symlink to be preserved")
+        val resolvedPhpunit = clonedPhpunitLink.toRealPath()
+        assertTrue(resolvedPhpunit.startsWith(clonedVendor), "Expected vendor/bin/phpunit to resolve inside cloned vendor, got: $resolvedPhpunit")
+
+        // Mutating the cloned vendor target must never mutate main checkout's vendor file
+        Files.writeString(resolvedPhpunit, "#!/usr/bin/env php\n<?php echo 'mutated';\n")
+        assertTrue(Files.readString(phpunitTarget).contains("phpunit"))
+
+        // Unsafe symlinks must all be stripped without harming external files
+        for (unsafe in listOf(
+            "vendor/bin/rel-escape",
+            "vendor/bin/abs-escape",
+            "vendor/bin/main-repo-escape",
+            "vendor/evil-dir",
+            "vendor/bin/chain-escape",
+            "vendor/bin/dangling",
+        )) {
+            assertFalse(
+                Files.exists(wt.worktreePath.resolve(unsafe), LinkOption.NOFOLLOW_LINKS),
+                "Expected unsafe symlink '$unsafe' to be stripped",
+            )
+        }
+        assertEquals("DO_NOT_TOUCH", Files.readString(outsideSecret))
+
+        // Verify fallback directory copier applies the same internal-preserve / external-strip rules
+        val fallbackDst = tmp.resolve("fallback-vendor")
+        manager.copyDirectoryFallback(repo.resolve("vendor"), fallbackDst)
+        val fallbackVendor = fallbackDst.toRealPath()
+        val fallbackPhpunit = fallbackDst.resolve("bin/phpunit")
+        assertTrue(Files.isSymbolicLink(fallbackPhpunit), "Expected fallback copy to preserve internal vendor/bin/phpunit symlink")
+        assertTrue(fallbackPhpunit.toRealPath().startsWith(fallbackVendor))
+        for (unsafe in listOf(
+            "bin/rel-escape",
+            "bin/abs-escape",
+            "bin/main-repo-escape",
+            "evil-dir",
+            "bin/chain-escape",
+            "bin/dangling",
+        )) {
+            assertFalse(
+                Files.exists(fallbackDst.resolve(unsafe), LinkOption.NOFOLLOW_LINKS),
+                "Expected fallback copy to omit unsafe symlink '$unsafe'",
+            )
+        }
+
+        manager.removeWorktree(repo, wt.worktreePath, wt.branchName)
+    }
+
+    @Test
+    fun `execProcess caps oversized stdout and stderr streams without deadlocking`(@TempDir tmp: Path) {
+        val capBytes = HubWorktreeManager.MAX_PROCESS_OUTPUT_BYTES
+        val res = manager.execProcess(
+            command = listOf(
+                "/bin/sh",
+                "-c",
+                "dd if=/dev/zero bs=65536 count=48 2>/dev/null | tr '\\0' 'A'; " +
+                    "dd if=/dev/zero bs=65536 count=48 2>/dev/null | tr '\\0' 'B' >&2",
+            ),
+            cwd = tmp,
+            timeoutSeconds = 15,
+        )
+        assertEquals(0, res.exitCode)
+        assertTrue(res.stdoutTruncated, "Expected stdoutTruncated to be true")
+        assertTrue(res.stderrTruncated, "Expected stderrTruncated to be true")
+        assertTrue(res.stdout.length <= capBytes, "Expected stdout to be capped at $capBytes chars, got ${res.stdout.length}")
+        assertTrue(res.stderr.length <= capBytes, "Expected stderr to be capped at $capBytes chars, got ${res.stderr.length}")
+        assertTrue(res.stdout.length >= capBytes - 64, "Expected stdout prefix to be retained up to cap, got ${res.stdout.length}")
+        assertTrue(res.stderr.length >= capBytes - 64, "Expected stderr prefix to be retained up to cap, got ${res.stderr.length}")
+    }
+
     private fun initGitRepo(repo: Path): Path {
         Files.createDirectories(repo)
         runGit(repo, "init", "-b", "main")

@@ -8,9 +8,16 @@ import dev.zaher.hub.domain.HubRuntimeUtil
 import dev.zaher.hub.domain.WorktreeBootstrapConfig
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.lang.foreign.Arena
+import java.lang.foreign.FunctionDescriptor
+import java.lang.foreign.Linker
+import java.lang.foreign.ValueLayout
+import java.lang.invoke.MethodHandle
+import java.nio.charset.StandardCharsets
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -449,22 +456,31 @@ class HubWorktreeManager(
         if (Files.isSymbolicLink(dst)) return
 
         val cloned = if (isMac) {
-            val res = execProcess(
-                command = listOf("cp", "-cR", src.toString(), dst.toString()),
-                cwd = realWorktreePath,
-                timeoutSeconds = 60,
-            )
-            if (res.exitCode == 0) {
-                if (Files.isDirectory(dst, LinkOption.NOFOLLOW_LINKS)) {
-                    stripSymlinks(dst)
-                }
+            val fastCloned = MacClonefile.tryCloneNoFollow(src, dst)
+            val macCloned = if (fastCloned) {
                 true
             } else {
                 if (Files.exists(dst, LinkOption.NOFOLLOW_LINKS)) {
                     runCatching { deleteRecursivelyNoFollow(dst) }
                 }
-                false
+                val res = execProcess(
+                    command = listOf("cp", "-cR", "--", src.toString(), dst.toString()),
+                    cwd = realWorktreePath,
+                    timeoutSeconds = 60,
+                )
+                if (res.exitCode == 0) {
+                    true
+                } else {
+                    if (Files.exists(dst, LinkOption.NOFOLLOW_LINKS)) {
+                        runCatching { deleteRecursivelyNoFollow(dst) }
+                    }
+                    false
+                }
             }
+            if (macCloned && Files.isDirectory(dst, LinkOption.NOFOLLOW_LINKS)) {
+                stripEscapingSymlinks(dst, isMac = true)
+            }
+            macCloned
         } else {
             false
         }
@@ -488,13 +504,40 @@ class HubWorktreeManager(
         return true
     }
 
-    private fun stripSymlinks(root: Path) {
+    private fun stripEscapingSymlinks(root: Path, isMac: Boolean) {
+        val realRoot = runCatching { root.toRealPath() }.getOrNull() ?: return
+        if (isMac) {
+            // BSD find -P uses dirent d_type and avoids lstat() on regular files inside large vendor/ trees.
+            val res = runCatching {
+                execProcess(
+                    command = listOf("find", "-P", realRoot.toString(), "-type", "l", "-print0"),
+                    cwd = realRoot,
+                    timeoutSeconds = 60,
+                )
+            }.getOrNull()
+            if (res != null && res.exitCode == 0 && !res.stdoutTruncated) {
+                for (raw in res.stdout.split('\u0000')) {
+                    if (raw.isEmpty()) continue
+                    val link = Path.of(raw)
+                    if (!isSafeInternalSymlink(link, realRoot)) {
+                        runCatching { Files.deleteIfExists(link) }
+                    }
+                }
+                return
+            }
+        }
+        stripEscapingSymlinksWalk(realRoot)
+    }
+
+    private fun stripEscapingSymlinksWalk(realRoot: Path) {
         Files.walkFileTree(
-            root,
+            realRoot,
             object : SimpleFileVisitor<Path>() {
                 override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
                     if (Files.isSymbolicLink(dir) || attrs.isSymbolicLink) {
-                        runCatching { Files.deleteIfExists(dir) }
+                        if (!isSafeInternalSymlink(dir, realRoot)) {
+                            runCatching { Files.deleteIfExists(dir) }
+                        }
                         return FileVisitResult.SKIP_SUBTREE
                     }
                     return FileVisitResult.CONTINUE
@@ -502,7 +545,9 @@ class HubWorktreeManager(
 
                 override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                     if (Files.isSymbolicLink(file) || attrs.isSymbolicLink) {
-                        runCatching { Files.deleteIfExists(file) }
+                        if (!isSafeInternalSymlink(file, realRoot)) {
+                            runCatching { Files.deleteIfExists(file) }
+                        }
                     }
                     return FileVisitResult.CONTINUE
                 }
@@ -510,21 +555,43 @@ class HubWorktreeManager(
         )
     }
 
-    private fun copyDirectoryFallback(src: Path, dst: Path) {
+    internal fun isSafeInternalSymlink(link: Path, realRoot: Path): Boolean {
+        val rawTarget = runCatching { Files.readSymbolicLink(link) }.getOrNull() ?: return false
+        if (rawTarget.isAbsolute) return false
+        val parent = link.parent ?: return false
+        val normalizedLink = link.toAbsolutePath().normalize()
+        if (!normalizedLink.startsWith(realRoot) || normalizedLink == realRoot) return false
+        val lexicalTarget = parent.resolve(rawTarget).normalize()
+        if (!lexicalTarget.startsWith(realRoot) || lexicalTarget == realRoot) return false
+        val realTarget = runCatching { link.toRealPath() }.getOrNull() ?: return false
+        if (!realTarget.startsWith(realRoot) || realTarget == realRoot) return false
+        if (normalizedLink.startsWith(realTarget)) return false
+        return true
+    }
+
+    internal fun copyDirectoryFallback(src: Path, dst: Path) {
+        val realSrc = src.toRealPath()
+        val pendingSymlinks = mutableListOf<Pair<Path, Path>>()
         Files.walkFileTree(
-            src,
+            realSrc,
             object : SimpleFileVisitor<Path>() {
                 override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    if (Files.isSymbolicLink(dir)) return FileVisitResult.SKIP_SUBTREE
-                    val target = dst.resolve(src.relativize(dir))
+                    if (Files.isSymbolicLink(dir) || attrs.isSymbolicLink) {
+                        collectRelativeSymlink(dir, realSrc, pendingSymlinks)
+                        return FileVisitResult.SKIP_SUBTREE
+                    }
+                    val target = dst.resolve(realSrc.relativize(dir))
                     Files.createDirectories(target)
                     return FileVisitResult.CONTINUE
                 }
 
                 override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    if (Files.isSymbolicLink(file) || attrs.isSymbolicLink) return FileVisitResult.CONTINUE
+                    if (Files.isSymbolicLink(file) || attrs.isSymbolicLink) {
+                        collectRelativeSymlink(file, realSrc, pendingSymlinks)
+                        return FileVisitResult.CONTINUE
+                    }
                     if (attrs.isRegularFile) {
-                        val target = dst.resolve(src.relativize(file))
+                        val target = dst.resolve(realSrc.relativize(file))
                         target.parent?.let { Files.createDirectories(it) }
                         Files.copy(file, target, StandardCopyOption.REPLACE_EXISTING, LinkOption.NOFOLLOW_LINKS)
                     }
@@ -532,6 +599,31 @@ class HubWorktreeManager(
                 }
             },
         )
+        if (pendingSymlinks.isNotEmpty() && Files.isDirectory(dst, LinkOption.NOFOLLOW_LINKS)) {
+            val realDst = dst.toRealPath()
+            for ((relPath, rawTarget) in pendingSymlinks) {
+                val dstLink = realDst.resolve(relPath).normalize()
+                if (!dstLink.startsWith(realDst) || dstLink == realDst) continue
+                if (Files.exists(dstLink, LinkOption.NOFOLLOW_LINKS)) continue
+                dstLink.parent?.let { Files.createDirectories(it) }
+                runCatching { Files.createSymbolicLink(dstLink, rawTarget) }
+            }
+            for ((relPath, _) in pendingSymlinks) {
+                val dstLink = realDst.resolve(relPath).normalize()
+                if (Files.isSymbolicLink(dstLink) && !isSafeInternalSymlink(dstLink, realDst)) {
+                    runCatching { Files.deleteIfExists(dstLink) }
+                }
+            }
+        }
+    }
+
+    private fun collectRelativeSymlink(link: Path, realSrc: Path, out: MutableList<Pair<Path, Path>>) {
+        val rawTarget = runCatching { Files.readSymbolicLink(link) }.getOrNull() ?: return
+        if (rawTarget.isAbsolute) return
+        val relPath = runCatching { realSrc.relativize(link) }.getOrNull() ?: return
+        val lexicalTarget = link.parent?.resolve(rawTarget)?.normalize() ?: return
+        if (!lexicalTarget.startsWith(realSrc) || lexicalTarget == realSrc) return
+        out.add(relPath to rawTarget)
     }
 
     internal fun deleteRecursivelyNoFollow(path: Path) {
@@ -780,11 +872,34 @@ class HubWorktreeManager(
         return FALLBACK_IO_POOL
     }
 
-    private fun drainStreamAsync(stream: InputStream): CompletableFuture<String> {
-        val future = CompletableFuture<String>()
+    private data class CappedStreamOutput(val text: String, val truncated: Boolean)
+
+    private fun drainStreamAsync(
+        stream: InputStream,
+        maxBytes: Int = MAX_PROCESS_OUTPUT_BYTES,
+    ): CompletableFuture<CappedStreamOutput> {
+        val future = CompletableFuture<CappedStreamOutput>()
         val thread = Thread({
             try {
-                future.complete(stream.bufferedReader().use { it.readText() })
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                var truncated = false
+                stream.use { input ->
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (!truncated) {
+                            val remaining = maxBytes - out.size()
+                            if (n <= remaining) {
+                                out.write(buf, 0, n)
+                            } else {
+                                if (remaining > 0) out.write(buf, 0, remaining)
+                                truncated = true
+                            }
+                        }
+                    }
+                }
+                future.complete(CappedStreamOutput(String(out.toByteArray(), StandardCharsets.UTF_8), truncated))
             } catch (t: Throwable) {
                 future.completeExceptionally(t)
             }
@@ -794,18 +909,29 @@ class HubWorktreeManager(
         return future
     }
 
-    internal data class ProcessResult(val exitCode: Int, val stdout: String, val stderr: String)
+    internal data class ProcessResult(
+        val exitCode: Int,
+        val stdout: String,
+        val stderr: String,
+        val stdoutTruncated: Boolean = false,
+        val stderrTruncated: Boolean = false,
+    )
 
     // Drains stdout and stderr concurrently so large stderr output cannot deadlock and timeout always fires
-    internal fun execProcess(command: List<String>, cwd: Path, timeoutSeconds: Long): ProcessResult {
+    internal fun execProcess(
+        command: List<String>,
+        cwd: Path,
+        timeoutSeconds: Long,
+        maxOutputBytes: Int = MAX_PROCESS_OUTPUT_BYTES,
+    ): ProcessResult {
         val pb = ProcessBuilder(command).directory(File(cwd.toString()))
         val env = pb.environment()
         runCatching {
             HubRuntimeUtil.loginEnvironment().forEach { (k, v) -> env[k] = v }
         }
         val proc = pb.start()
-        val stdoutFuture = drainStreamAsync(proc.inputStream)
-        val stderrFuture = drainStreamAsync(proc.errorStream)
+        val stdoutFuture = drainStreamAsync(proc.inputStream, maxOutputBytes)
+        val stderrFuture = drainStreamAsync(proc.errorStream, maxOutputBytes)
 
         val finished = try {
             proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
@@ -820,18 +946,30 @@ class HubWorktreeManager(
             val out = getFutureSafely(stdoutFuture, 500, proc)
             val err = getFutureSafely(stderrFuture, 500, proc)
             return ProcessResult(
-                -1,
-                out,
-                if (err.isBlank()) "Timed out after ${timeoutSeconds}s" else "$err\nTimed out after ${timeoutSeconds}s",
+                exitCode = -1,
+                stdout = out.text,
+                stderr = if (err.text.isBlank()) "Timed out after ${timeoutSeconds}s" else "${err.text}\nTimed out after ${timeoutSeconds}s",
+                stdoutTruncated = out.truncated,
+                stderrTruncated = err.truncated,
             )
         }
 
         val stdout = getFutureSafely(stdoutFuture, 2000, proc)
         val stderr = getFutureSafely(stderrFuture, 2000, proc)
-        return ProcessResult(proc.exitValue(), stdout, stderr)
+        return ProcessResult(
+            exitCode = proc.exitValue(),
+            stdout = stdout.text,
+            stderr = stderr.text,
+            stdoutTruncated = stdout.truncated,
+            stderrTruncated = stderr.truncated,
+        )
     }
 
-    private fun getFutureSafely(future: CompletableFuture<String>, timeoutMs: Long, proc: Process): String {
+    private fun getFutureSafely(
+        future: CompletableFuture<CappedStreamOutput>,
+        timeoutMs: Long,
+        proc: Process,
+    ): CappedStreamOutput {
         return try {
             future.get(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (e: InterruptedException) {
@@ -839,7 +977,7 @@ class HubWorktreeManager(
             Thread.currentThread().interrupt()
             throw e
         } catch (_: Exception) {
-            ""
+            CappedStreamOutput("", false)
         }
     }
 
@@ -864,9 +1002,41 @@ class HubWorktreeManager(
             SAFE_REF_REGEX.matches(refName)
     }
 
+    private object MacClonefile {
+        private const val CLONE_NOFOLLOW = 0x0001
+
+        private val clonefileHandle: MethodHandle? by lazy {
+            runCatching {
+                val linker = Linker.nativeLinker()
+                val symbol = linker.defaultLookup().find("clonefile").orElse(null) ?: return@runCatching null
+                linker.downcallHandle(
+                    symbol,
+                    FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_INT,
+                    ),
+                )
+            }.getOrNull()
+        }
+
+        fun tryCloneNoFollow(src: Path, dst: Path): Boolean {
+            val handle = clonefileHandle ?: return false
+            return runCatching {
+                Arena.ofConfined().use { arena ->
+                    val srcMem = arena.allocateFrom(src.toString())
+                    val dstMem = arena.allocateFrom(dst.toString())
+                    (handle.invokeExact(srcMem, dstMem, CLONE_NOFOLLOW) as Int) == 0
+                }
+            }.getOrDefault(false)
+        }
+    }
+
     companion object {
         const val WORKTREES_DIR_NAME = ".hub-worktrees"
         const val MARKER_FILE_NAME = ".hub-worktree.json"
+        internal const val MAX_PROCESS_OUTPUT_BYTES = 2 * 1024 * 1024
         private val GITDIR_REGEX = Regex("^gitdir:\\s*(.+)$", RegexOption.MULTILINE)
         private val COMMIT_SHA_REGEX = Regex("^[0-9a-fA-F]{7,64}$")
         private val SAFE_TASK_ID_REGEX = Regex("^[A-Za-z0-9._-]+$")

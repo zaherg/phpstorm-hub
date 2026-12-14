@@ -283,14 +283,17 @@ class AcpStdioClient(
 
     private fun readStderr() {
         try {
-            BufferedReader(InputStreamReader(process.errorStream, StandardCharsets.UTF_8)).use { reader ->
+            InputStreamReader(process.errorStream, StandardCharsets.UTF_8).use { reader ->
+                val buf = CharArray(4096)
                 while (!closed.get()) {
-                    val line = reader.readLine() ?: break
+                    val n = reader.read(buf)
+                    if (n < 0) break
+                    if (n == 0) continue
                     synchronized(stderrBuffer) {
-                        if (stderrBuffer.length > 16_000) {
-                            stderrBuffer.delete(0, 8_000)
+                        stderrBuffer.append(buf, 0, n)
+                        if (stderrBuffer.length > MAX_STDERR_CHARS) {
+                            stderrBuffer.delete(0, stderrBuffer.length - MAX_STDERR_CHARS)
                         }
-                        stderrBuffer.append(line).append('\n')
                     }
                 }
             }
@@ -452,6 +455,7 @@ class AcpStdioClient(
         private const val MAX_CALLBACK_QUEUE = 32
         private const val MAX_JSON_LINE_CHARS = 2 * 1024 * 1024
         private const val MAX_TURN_TEXT_CHARS = 500_000
+        private const val MAX_STDERR_CHARS = 16_000
 
         fun spawn(
             launchSpec: AgentLaunchSpec,
