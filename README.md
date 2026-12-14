@@ -46,10 +46,10 @@ If PhpStorm shows `Cannot update plugin. Choose where it was installed from to r
 	JAVA_HOME="/path/to/PhpStorm.app/Contents/jbr/Contents/Home" ./gradlew -PlocalPhpStormPath="/path/to/PhpStorm.app" test buildPlugin
 	```
 
-2. Locate the installable archive at `build/distributions/phpstorm-hub-0.1.4.zip`.
+2. Locate the installable archive at `build/distributions/phpstorm-hub-0.1.5.zip`.
 3. Open **Settings**, then **Plugins** in PhpStorm.
 4. Click the gear icon and select **Install Plugin from Disk**.
-5. Select `build/distributions/phpstorm-hub-0.1.4.zip` and restart PhpStorm when prompted.
+5. Select `build/distributions/phpstorm-hub-0.1.5.zip` and restart PhpStorm when prompted.
 
 ## Configure PhpStorm Hub
 

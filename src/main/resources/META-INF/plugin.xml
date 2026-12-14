@@ -34,6 +34,14 @@
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.1.5</h3>
+        <ul>
+            <li>Hardened worktree auto-approval with per-action input allowlists, glob containment checks, protected-directory checks, real-path worktree isolation, full-SHA merge pinning, expanded registry environment sanitization, and MCP trust and payload limits.</li>
+            <li>Fixed ACP callback thread-pool concurrency, switched ACP stdout parsing to chunked buffers, capped stderr and git process streams, and preserved safe internal <code>vendor/bin</code> symlinks while accelerating macOS worktree cloning via native <code>clonefile</code>.</li>
+            <li>Moved history and log loading off the UI thread, replaced idle UI polling with bounded on-demand log flushes and debounced search, switched View Diff to lazy loading with batched <code>git cat-file --batch</code> reads, capped in-memory history and changed-file lists, and stopped executors in parallel.</li>
+            <li>Made settings and project override storage thread-safe with defensive copies, isolated concurrent model option probes with TTL and LRU bounds, normalized exclude URLs across platforms, and disposed Settings debounce timers on close.</li>
+        </ul>
+
         <h3>0.1.4</h3>
         <ul>
             <li>Enforced PhpStorm Trusted Projects checks across all Hub git, diff, orphan cleanup, and project skill install actions, and disabled repo git hooks and fsmonitor on read-only and cleanup git calls.</li>
