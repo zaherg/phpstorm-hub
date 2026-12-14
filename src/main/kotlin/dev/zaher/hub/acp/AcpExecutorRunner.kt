@@ -156,9 +156,14 @@ class AcpExecutorRunner {
             PendingPermission(
                 requestId = prompt.requestId,
                 taskId = taskId,
-                title = prompt.title,
-                kind = prompt.kind,
-                options = prompt.options,
+                title = sanitizeDisplayText(prompt.title, collapseWhitespace = true).ifEmpty { "Permission requested" },
+                kind = prompt.kind?.let { sanitizeDisplayText(it, collapseWhitespace = true) }?.takeIf { it.isNotEmpty() },
+                options = prompt.options.map { opt ->
+                    opt.copy(
+                        name = sanitizeDisplayText(opt.name, collapseWhitespace = true).ifEmpty { opt.optionId },
+                        kind = opt.kind?.let { sanitizeDisplayText(it, collapseWhitespace = true) }?.takeIf { it.isNotEmpty() },
+                    )
+                },
                 details = formatPermissionDetails(prompt.rawParams),
             ),
         )
@@ -171,16 +176,51 @@ class AcpExecutorRunner {
         collectLocations(toolCall?.get("locations"), locs)
         collectLocations(rawParams["locations"], locs)
         if (locs.isNotEmpty()) {
-            parts.add("Targets: ${locs.distinct().joinToString(", ").take(300)}")
-        }
-        val rawInput = toolCall?.get("rawInput") ?: rawParams["rawInput"]
-        if (rawInput != null && rawInput !is kotlinx.serialization.json.JsonNull) {
-            val rendered = rawInput.toString().replace('\r', ' ').replace('\n', ' ').trim()
-            if (rendered.isNotEmpty() && rendered != "{}") {
-                parts.add("Input: ${rendered.take(400)}")
+            val sanitizedLocs = locs.map { sanitizeDisplayText(it, collapseWhitespace = true) }
+                .filter { it.isNotEmpty() }
+                .distinct()
+            if (sanitizedLocs.isNotEmpty()) {
+                parts.add("Targets: ${sanitizedLocs.joinToString(", ").take(300)}")
             }
         }
+        val renderedInputs = listOfNotNull(toolCall?.get("rawInput"), rawParams["rawInput"])
+            .filter { it !is JsonNull }
+            .map { sanitizeDisplayText(it.toString(), collapseWhitespace = true) }
+            .filter { it.isNotEmpty() && it != "{}" }
+            .distinct()
+        if (renderedInputs.isNotEmpty()) {
+            parts.add("Input: ${renderedInputs.joinToString(" | ").take(400)}")
+        }
         return parts.takeIf { it.isNotEmpty() }?.joinToString("\n")
+    }
+
+    private fun sanitizeDisplayText(raw: String, collapseWhitespace: Boolean = false): String {
+        val withoutAnsi = ANSI_ESCAPE_REGEX.replace(raw, "")
+        val sb = StringBuilder(withoutAnsi.length)
+        for (ch in withoutAnsi) {
+            if (isBidiControl(ch)) continue
+            val code = ch.code
+            when {
+                ch == '\r' || ch == '\n' || ch == '\t' -> sb.append(' ')
+                code < 0x20 || code == 0x7F || code in 0x80..0x9F -> continue
+                else -> sb.append(ch)
+            }
+        }
+        val cleaned = sb.toString()
+        return if (collapseWhitespace) {
+            WHITESPACE_RUN_REGEX.replace(cleaned, " ").trim()
+        } else {
+            cleaned.trim()
+        }
+    }
+
+    private fun isBidiControl(ch: Char): Boolean {
+        val code = ch.code
+        return code in 0x202A..0x202E ||
+            code in 0x2066..0x2069 ||
+            code == 0x200E ||
+            code == 0x200F ||
+            code == 0x061C
     }
 
     private data class ExtractedTargets(
@@ -582,6 +622,8 @@ class AcpExecutorRunner {
     }
 
     companion object {
+        private val ANSI_ESCAPE_REGEX = Regex("\\u001B\\[[0-9;?]*[ -/]*[@-~]")
+        private val WHITESPACE_RUN_REGEX = Regex("\\s+")
         private val URI_SCHEME_REGEX = Regex("^[A-Za-z][A-Za-z0-9+.-]+:")
         private val WINDOWS_DRIVE_PREFIX = Regex("^[A-Za-z]:")
         private val SAFE_WORKTREE_KINDS = setOf("read", "edit", "write", "delete", "move", "search", "think")

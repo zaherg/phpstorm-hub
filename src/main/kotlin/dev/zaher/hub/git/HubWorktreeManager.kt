@@ -183,7 +183,7 @@ class HubWorktreeManager(
             CompletableFuture.completedFuture(fastHead)
         } else {
             CompletableFuture.supplyAsync({
-                runGit(canonicalWt, listOf("rev-parse", "--short", "HEAD"))
+                runGit(canonicalWt, listOf("rev-parse", "--verify", "HEAD"))
             }, executor)
         }
 
@@ -313,24 +313,20 @@ class HubWorktreeManager(
             return false to "Refusing to merge invalid or non-hub branch: '$branchName'"
         }
         val canonicalRoot = repoRoot.toAbsolutePath().normalize()
-        val pinnedPrefix = expectedCommitPrefix?.trim()?.takeIf { it.isNotEmpty() }
-        val mergeTarget = if (pinnedPrefix != null) {
-            if (!COMMIT_SHA_REGEX.matches(pinnedPrefix)) {
-                return false to "Refusing to merge invalid pinned commit: '$pinnedPrefix'"
-            }
-            val tipSha = runGit(canonicalRoot, listOf("rev-parse", "--verify", "refs/heads/$branchName"))?.trim()
-                ?: return false to "Could not resolve branch tip for '$branchName'."
-            if (!tipSha.startsWith(pinnedPrefix, ignoreCase = true)) {
-                return false to "Branch '$branchName' changed since review (expected $pinnedPrefix, found ${tipSha.take(7)}). Re-review the diff before merging."
-            }
-            tipSha
-        } else {
-            branchName
+        val pinnedSha = expectedCommitPrefix?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return false to "Refusing to merge '$branchName' without a pinned full commit SHA. Re-review the task before merging."
+        if (!FULL_COMMIT_SHA_REGEX.matches(pinnedSha)) {
+            return false to "Refusing to merge '$branchName': expected a full 40-character commit SHA, got '$pinnedSha'."
+        }
+        val tipSha = runGit(canonicalRoot, listOf("rev-parse", "--verify", "refs/heads/$branchName"))?.trim()
+            ?: return false to "Could not resolve branch tip for '$branchName'."
+        if (!tipSha.equals(pinnedSha, ignoreCase = true)) {
+            return false to "Branch '$branchName' changed since review (expected ${pinnedSha.take(12)}, found ${tipSha.take(12)}). Re-review the diff before merging."
         }
         val res = execProcess(
             command = listOf(
                 "git", "-C", canonicalRoot.toString(),
-                "merge", "--no-ff", "--no-edit", "--", mergeTarget,
+                "merge", "--no-ff", "--no-edit", "--", tipSha,
             ),
             cwd = canonicalRoot,
             timeoutSeconds = 60,
@@ -711,18 +707,18 @@ class HubWorktreeManager(
             if (branch.isBlank() || branch.startsWith("-")) return null
             val normalizedCommon = layout.commonDir.normalize()
             val looseRef = normalizedCommon.resolve(ref).normalize()
-            val shortSha = if (looseRef.startsWith(normalizedCommon) && Files.isRegularFile(looseRef)) {
+            val fullSha = if (looseRef.startsWith(normalizedCommon) && Files.isRegularFile(looseRef)) {
                 runCatching {
                     val content = Files.readString(looseRef).trim()
-                    if (COMMIT_SHA_REGEX.matches(content)) content.take(7) else null
+                    if (FULL_COMMIT_SHA_REGEX.matches(content)) content.lowercase() else null
                 }.getOrNull()
             } else {
                 null
             }
-            return branch to shortSha
+            return branch to fullSha
         }
-        if (!COMMIT_SHA_REGEX.matches(raw)) return null
-        return "HEAD" to raw.take(7)
+        if (!FULL_COMMIT_SHA_REGEX.matches(raw)) return null
+        return "HEAD" to raw.lowercase()
     }
 
     private fun parseDiffNameStatus(output: String?): List<ChangedFile> {
@@ -1038,7 +1034,7 @@ class HubWorktreeManager(
         const val MARKER_FILE_NAME = ".hub-worktree.json"
         internal const val MAX_PROCESS_OUTPUT_BYTES = 2 * 1024 * 1024
         private val GITDIR_REGEX = Regex("^gitdir:\\s*(.+)$", RegexOption.MULTILINE)
-        private val COMMIT_SHA_REGEX = Regex("^[0-9a-fA-F]{7,64}$")
+        private val FULL_COMMIT_SHA_REGEX = Regex("^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$")
         private val SAFE_TASK_ID_REGEX = Regex("^[A-Za-z0-9._-]+$")
         private val SAFE_REF_REGEX = Regex("^[A-Za-z0-9._/-]+$")
         private val EXCLUDE_LOCK = Any()

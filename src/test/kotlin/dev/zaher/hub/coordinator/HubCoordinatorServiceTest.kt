@@ -680,6 +680,260 @@ class HubCoordinatorServiceTest {
         }
     }
 
+    @Test
+    fun `mergeTaskBranch stops live executor and blocks merge when uncommitted edits appear after finishTurn`(@TempDir tmp: Path) {
+        val repo = initSimpleRepo(tmp.resolve("merge-dirty-repo"))
+        val commitScript = tmp.resolve("commit-acp.sh")
+        Files.writeString(
+            commitScript,
+            """
+            #!/bin/sh
+            while IFS= read -r line; do
+              id=${'$'}(printf '%s' "${'$'}line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+              case "${'$'}line" in
+                *'"method":"initialize"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/new"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"merge-sess-1","configOptions":[]}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/prompt"'*)
+                  printf '<?php // committed\n' > Feature.php
+                  git add Feature.php
+                  git commit -m "add feature" >/dev/null 2>&1
+                  printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"merge-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Committed"}}}}\n'
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "${'$'}id"
+                  ;;
+              esac
+            done
+            """.trimIndent() + "\n",
+        )
+        Files.setPosixFilePermissions(commitScript, PosixFilePermissions.fromString("rwxr-xr-x"))
+        val fakeAgent = createFakeAgent("acp.registry.commit", "Commit ACP", commitScript)
+        val coordinator = HubCoordinatorService(
+            project = null,
+            repoRootProvider = { repo },
+            configProvider = {
+                Triple(
+                    ExecutorProfile(agentId = fakeAgent.id, modelId = null, modeId = null, thoughtLevel = null, maxParallelExecutors = 1),
+                    WorktreeBootstrapConfig(enabled = true, pathsToClone = emptyList()),
+                    ApprovalPolicy.AUTO_APPROVE_WORKTREE_EDITS,
+                )
+            },
+            agentResolver = { fakeAgent },
+            worktreeManager = HubWorktreeManager(notifyVfs = false),
+        )
+
+        try {
+            val task = coordinator.dispatchTask("Commit feature", "Add Feature.php")
+            val (status, reports) = coordinator.awaitReports(listOf(task.taskId), timeoutSeconds = 15)
+            assertEquals("done", status)
+            val completed = reports.single()
+            assertEquals(TaskState.COMPLETED, completed.state)
+            assertFalse(completed.hasUncommittedChanges)
+
+            // Dirty the worktree AFTER finishTurn while cached hasUncommittedChanges is false
+            Files.writeString(completed.worktreePath.resolve("late-uncommitted.php"), "<?php // dirty\n")
+            val (ok, msg) = coordinator.mergeTaskBranch(task.taskId)
+            assertFalse(ok, "Expected mergeTaskBranch to reject fresh uncommitted changes even when cached flag was false: $msg")
+            assertTrue(msg.contains("uncommitted", ignoreCase = true), "Unexpected message: $msg")
+        } finally {
+            coordinator.dispose()
+        }
+    }
+
+    @Test
+    fun `executeRevisionTurn treats symlinked main repo root as non-isolated and prompts for permission`(@TempDir tmp: Path) {
+        val realRepo = initSimpleRepo(tmp.resolve("real-repo"))
+        val symlinkRepo = Files.createSymbolicLink(tmp.resolve("symlink-repo"), realRepo)
+        var useSymlinkRoot = false
+
+        val permScript = tmp.resolve("perm-revision-acp.sh")
+        Files.writeString(
+            permScript,
+            """
+            #!/bin/sh
+            while IFS= read -r line; do
+              id=${'$'}(printf '%s' "${'$'}line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+              case "${'$'}line" in
+                *'"method":"initialize"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/new"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sym-sess-1","configOptions":[]}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/prompt"'*)
+                  printf '{"jsonrpc":"2.0","id":501,"method":"session/request_permission","params":{"toolCall":{"title":"Edit App.php","kind":"edit","rawInput":{"path":"App.php"}},"options":[{"optionId":"allow-1","name":"Allow","kind":"allow_once"}]}}\n'
+                  IFS= read -r perm_reply
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "${'$'}id"
+                  ;;
+              esac
+            done
+            """.trimIndent() + "\n",
+        )
+        Files.setPosixFilePermissions(permScript, PosixFilePermissions.fromString("rwxr-xr-x"))
+        val fakeAgent = createFakeAgent("acp.registry.permrev", "PermRev ACP", permScript)
+        val historyDir = tmp.resolve("sym-history")
+
+        // Persist a COMPLETED non-isolated task pointing at realRepo, then reopen coordinator via symlinkRepo
+        val store = HubHistoryStore(historyDir)
+        store.saveTasks(
+            listOf(
+                dev.zaher.hub.domain.TaskRecord(
+                    taskId = "t-noniso1",
+                    title = "Main repo edit",
+                    instructions = "Edit App.php",
+                    state = TaskState.COMPLETED,
+                    revision = 1,
+                    branchName = "main",
+                    worktreePath = realRepo,
+                    agentId = fakeAgent.id,
+                    modelId = null,
+                ),
+            ),
+        )
+        useSymlinkRoot = true
+
+        val coordinator = HubCoordinatorService(
+            project = null,
+            repoRootProvider = { if (useSymlinkRoot) symlinkRepo else realRepo },
+            configProvider = {
+                Triple(
+                    ExecutorProfile(agentId = fakeAgent.id, modelId = null, modeId = null, thoughtLevel = null, maxParallelExecutors = 1),
+                    WorktreeBootstrapConfig(enabled = false, pathsToClone = emptyList()),
+                    ApprovalPolicy.AUTO_APPROVE_WORKTREE_EDITS,
+                )
+            },
+            agentResolver = { fakeAgent },
+            worktreeManager = HubWorktreeManager(notifyVfs = false),
+            historyStore = store,
+        )
+
+        try {
+            coordinator.requestChanges("t-noniso1", "Make second edit")
+            val (status, reports) = coordinator.awaitReports(listOf("t-noniso1"), timeoutSeconds = 10)
+            assertEquals(
+                "waiting_input",
+                status,
+                "Expected non-isolated revision via symlinked repoRoot to require manual approval instead of auto-approving, got status=$status state=${reports.singleOrNull()?.state}",
+            )
+            coordinator.cancelTask("t-noniso1")
+        } finally {
+            coordinator.dispose()
+        }
+    }
+
+    @Test
+    fun `requestChanges enforces active task limit, session budget, settings profile lock, and approveTask checks trust`(@TempDir tmp: Path) {
+        val repo = initSimpleRepo(tmp.resolve("mcp-limits-repo"))
+        val fastScript = tmp.resolve("fast-settings-acp.sh")
+        Files.writeString(
+            fastScript,
+            """
+            #!/bin/sh
+            while IFS= read -r line; do
+              id=${'$'}(printf '%s' "${'$'}line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+              case "${'$'}line" in
+                *'"method":"initialize"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/new"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"settings-sess-1","configOptions":[{"id":"model","name":"Model","category":"model","currentValue":"m-new","options":[{"value":"m-new","name":"New"}]}]}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/set_config_option"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"model","name":"Model","category":"model","currentValue":"m-new","options":[{"value":"m-new","name":"New"}]}]}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/prompt"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "${'$'}id"
+                  ;;
+              esac
+            done
+            """.trimIndent() + "\n",
+        )
+        Files.setPosixFilePermissions(fastScript, PosixFilePermissions.fromString("rwxr-xr-x"))
+        val configuredAgent = createFakeAgent("acp.registry.new-agent", "New ACP", fastScript)
+        val staleAgent = createFakeAgent("acp.registry.old-agent", "Old ACP", fastScript)
+        val historyDir = tmp.resolve("limits-history")
+        val store = HubHistoryStore(historyDir)
+
+        // Create 10 restored COMPLETED tasks with stale agent/model IDs and real worktree folders
+        val restoredTasks = (1..10).map { i ->
+            val wt = Files.createDirectories(repo.resolve(".hub-worktrees/t-restored$i"))
+            dev.zaher.hub.domain.TaskRecord(
+                taskId = "t-restored$i",
+                title = "Restored $i",
+                instructions = "Do $i",
+                state = TaskState.COMPLETED,
+                revision = 1,
+                branchName = "hub/t-restored$i",
+                worktreePath = wt,
+                agentId = staleAgent.id,
+                modelId = "m-old",
+            )
+        }
+        store.saveTasks(restoredTasks)
+
+        var trusted = true
+        val coordinator = HubCoordinatorService(
+            project = null,
+            repoRootProvider = { repo },
+            configProvider = {
+                Triple(
+                    ExecutorProfile(agentId = configuredAgent.id, modelId = "m-new", modeId = null, thoughtLevel = null, maxParallelExecutors = 2),
+                    WorktreeBootstrapConfig(enabled = true, pathsToClone = emptyList()),
+                    ApprovalPolicy.AUTO_APPROVE_WORKTREE_EDITS,
+                )
+            },
+            agentResolver = { id -> if (id == staleAgent.id) staleAgent else configuredAgent },
+            worktreeManager = HubWorktreeManager(notifyVfs = false),
+            historyStore = store,
+            projectTrustChecker = { trusted },
+        )
+
+        try {
+            // Reviving a restored task must lock it to current Settings agent & model, not stale history values
+            val revived = coordinator.requestChanges("t-restored1", "Apply current settings")
+            assertEquals(configuredAgent.id, revived.agentId)
+            assertEquals("m-new", revived.modelId)
+            val (st, _) = coordinator.awaitReports(listOf("t-restored1"), timeoutSeconds = 15)
+            assertEquals("done", st)
+
+            // Reviving beyond MAX_ACTIVE_TASKS (8) must be rejected
+            for (i in 2..8) {
+                coordinator.requestChanges("t-restored$i", "Revive $i")
+                coordinator.awaitReports(listOf("t-restored$i"), timeoutSeconds = 15)
+            }
+            assertThrows(IllegalStateException::class.java) {
+                coordinator.requestChanges("t-restored9", "Should exceed MAX_ACTIVE_TASKS")
+            }
+
+            // Additional requestChanges turns also consume MAX_DISPATCHES_PER_SESSION (15)
+            // 8 turns already used (t-restored1..8); 7 more reach 15, and the 16th must fail
+            repeat(3) {
+                coordinator.requestChanges("t-restored1", "More feedback $it")
+                coordinator.awaitReports(listOf("t-restored1"), timeoutSeconds = 15)
+            }
+            repeat(3) {
+                coordinator.requestChanges("t-restored2", "More feedback $it")
+                coordinator.awaitReports(listOf("t-restored2"), timeoutSeconds = 15)
+            }
+            coordinator.requestChanges("t-restored3", "15th session turn")
+            coordinator.awaitReports(listOf("t-restored3"), timeoutSeconds = 15)
+            val budgetErr = assertThrows(IllegalStateException::class.java) {
+                coordinator.requestChanges("t-restored3", "16th turn exceeds session budget")
+            }
+            assertTrue(budgetErr.message.orEmpty().contains("Session dispatch limit"))
+
+            // Untrusted project must block approveTask
+            trusted = false
+            assertThrows(SecurityException::class.java) {
+                coordinator.approveTask("t-restored1")
+            }
+        } finally {
+            coordinator.dispose()
+        }
+    }
+
     private fun initSimpleRepo(repo: Path): Path {
         Files.createDirectories(repo)
         runGit(repo, "init", "-b", "main")

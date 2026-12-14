@@ -308,4 +308,51 @@ class AcpStdioClientTest {
             )
         }
     }
+
+    @Test
+    fun `assigns distinct plugin-owned requestIds when agent reuses the same JSON-RPC id`(@TempDir tmp: Path) {
+        val script = tmp.resolve("mock-dup-id.sh")
+        Files.writeString(
+            script,
+            """
+            #!/bin/sh
+            while IFS= read -r line; do
+              id=${'$'}(printf '%s' "${'$'}line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+              case "${'$'}line" in
+                *'"method":"initialize"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/new"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-dup","configOptions":[]}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/prompt"'*)
+                  printf '{"jsonrpc":"2.0","id":999,"method":"session/request_permission","params":{"toolCall":{"title":"Prompt 1","kind":"execute"},"options":[{"optionId":"ok-1","name":"Allow","kind":"allow_once"}]}}\n'
+                  printf '{"jsonrpc":"2.0","id":999,"method":"session/request_permission","params":{"toolCall":{"title":"Prompt 2","kind":"execute"},"options":[{"optionId":"ok-2","name":"Allow","kind":"allow_once"}]}}\n'
+                  IFS= read -r r1
+                  IFS= read -r r2
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "${'$'}id"
+                  ;;
+              esac
+            done
+            """.trimIndent() + "\n",
+        )
+        Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"))
+
+        val seenIds = java.util.Collections.synchronizedList(mutableListOf<String>())
+        AcpStdioClient.spawn(
+            launchSpec = AgentLaunchSpec.Binary(script),
+            cwd = tmp,
+            onPermissionRequest = { req ->
+                seenIds.add(req.requestId)
+                req.options.firstOrNull()?.optionId
+            },
+        ).use { client ->
+            client.initialize()
+            val session = client.newSession(tmp)
+            val res = client.prompt(session.sessionId, "Trigger duplicate RPC ids", timeoutSeconds = 5)
+            assertEquals("end_turn", res.stopReason)
+            assertEquals(2, seenIds.size)
+            assertTrue(seenIds[0] != seenIds[1], "Expected unique plugin-owned requestIds, got: $seenIds")
+        }
+    }
 }

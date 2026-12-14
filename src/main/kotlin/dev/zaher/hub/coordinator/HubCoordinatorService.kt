@@ -19,6 +19,7 @@ import dev.zaher.hub.git.HubWorktreeManager
 import dev.zaher.hub.git.OrphanedWorktree
 import dev.zaher.hub.settings.HubProjectSettings
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
@@ -158,10 +159,14 @@ class HubCoordinatorService(
             }
             current
         }
-        if (rec.hasUncommittedChanges && Files.isDirectory(rec.worktreePath)) {
+        // Stop any live executor session before inspecting dirty state and merging so it cannot mutate the branch concurrently.
+        closeSession(taskId)
+
+        if (Files.isDirectory(rec.worktreePath)) {
             val baseRef = rec.baseCommit.ifBlank { getBaseBranch(taskId) }
             val freshGit = runCatching { worktreeManager.gitSummary(rec.worktreePath, baseRef) }.getOrNull()
-            if (freshGit == null || freshGit.hasUncommittedChanges) {
+                ?: return false to "Could not verify worktree status in ${rec.worktreePath} before merging."
+            if (freshGit.hasUncommittedChanges) {
                 return false to "Task $taskId has uncommitted changes in ${rec.worktreePath}. Commit or stash them before merging."
             }
         }
@@ -272,8 +277,21 @@ class HubCoordinatorService(
         }
 
         val (rawProfile, _, approvalPolicy) = configProvider()
-        syncMaxParallel(rawProfile.maxParallelExecutors)
+        val effectiveAgentId = rawProfile.agentId
+        val configuredAgent = agentResolver(effectiveAgentId)
+            ?: throw IllegalStateException(
+                "No runnable installed ACP agent found for '${effectiveAgentId.ifBlank { "default" }}'. Configure one under Settings | Tools | Orchestrator Hub.",
+            )
+        require(configuredAgent.authMode.canSpawnDirectly) {
+            "${configuredAgent.displayName} uses JetBrains AI auth and cannot be spawned directly. Pick an externally authenticated agent in Settings | Tools | Orchestrator Hub."
+        }
+        val effectiveProfile = rawProfile.copy(
+            agentId = configuredAgent.id,
+            modelId = rawProfile.modelId ?: configuredAgent.defaultModel,
+        )
+        syncMaxParallel(effectiveProfile.maxParallelExecutors)
 
+        var mismatchedSessionToClose: AcpExecutorSession? = null
         val updated = stateLock.withLock {
             checkNotDisposed()
             val existing = tasks[taskId] ?: throw IllegalArgumentException("Unknown taskId: $taskId")
@@ -291,9 +309,27 @@ class HubCoordinatorService(
             require(!existing.worktreeCleaned && Files.isDirectory(existing.worktreePath)) {
                 "Worktree for task $taskId has been cleaned or no longer exists."
             }
+            if (existing.taskId in restoredTaskIds) {
+                val activeCount = tasks.values.count { !it.state.isTerminal && it.taskId !in restoredTaskIds }
+                check(activeCount < MAX_ACTIVE_TASKS) {
+                    "Active task limit ($MAX_ACTIVE_TASKS) reached. Approve or cancel existing tasks before reviving more."
+                }
+            }
+            check(sessionDispatchCount < MAX_DISPATCHES_PER_SESSION) {
+                "Session dispatch limit ($MAX_DISPATCHES_PER_SESSION) reached. Ask the user to click Stop All in Hub Executors to reset the batch limit."
+            }
+            sessionDispatchCount++
+
+            val profileChanged = existing.agentId != effectiveProfile.agentId || existing.modelId != effectiveProfile.modelId
+            if (profileChanged) {
+                mismatchedSessionToClose = sessions.remove(taskId)
+            }
             val next = existing.copy(
                 state = TaskState.QUEUED,
                 revision = existing.revision + 1,
+                agentId = effectiveProfile.agentId,
+                modelId = effectiveProfile.modelId,
+                acpSessionId = if (profileChanged) null else existing.acpSessionId,
                 summary = null,
                 errorMessage = null,
                 pendingPermission = null,
@@ -304,11 +340,12 @@ class HubCoordinatorService(
             stateChanged.signalAll()
             next
         }
+        mismatchedSessionToClose?.let { runCatching { it.close() } }
         notifyTasksChanged()
         appendLog(taskId, "\n--- Revision ${updated.revision} feedback ---\n$trimmedFeedback\n")
 
         submitWorkerTask(taskId) {
-            executeRevisionTurn(taskId, trimmedFeedback, rawProfile, approvalPolicy)
+            executeRevisionTurn(taskId, trimmedFeedback, effectiveProfile, approvalPolicy)
         }
         return updated
     }
@@ -372,12 +409,10 @@ class HubCoordinatorService(
         notifyTasksChanged()
         appendLog(taskId, "\n--- Retry (revision ${updated.revision}) ---\n")
 
-        val canonicalRoot = repoRoot.toAbsolutePath().normalize()
-        val canonicalWt = updated.worktreePath.toAbsolutePath().normalize()
-        val hasReadyWorktree = Files.isDirectory(canonicalWt) && (
-            canonicalWt == canonicalRoot ||
-                Files.isRegularFile(canonicalWt.resolve(HubWorktreeManager.MARKER_FILE_NAME))
-            )
+        val isSameRoot = runCatching {
+            updated.worktreePath.toRealPath() == repoRoot.toRealPath()
+        }.getOrDefault(false)
+        val hasReadyWorktree = isSameRoot || isIsolatedWorktreePath(repoRoot, updated.worktreePath)
 
         submitWorkerTask(taskId) {
             if (hasReadyWorktree) {
@@ -390,6 +425,7 @@ class HubCoordinatorService(
     }
 
     fun approveTask(taskId: String): TaskRecord {
+        requireTrustedProject()
         var sessionToClose: AcpExecutorSession? = null
         val approved = stateLock.withLock {
             val existing = tasks[taskId] ?: throw IllegalArgumentException("Unknown taskId: $taskId")
@@ -694,8 +730,11 @@ class HubCoordinatorService(
             val session = existingSession ?: run {
                 val agent = agentResolver(current.agentId)
                     ?: throw IllegalStateException("Agent '${current.agentId}' is no longer installed.")
-                val canonicalRoot = runCatching { repoRootProvider().toAbsolutePath().normalize() }.getOrNull()
-                val isIsolated = canonicalRoot != null && current.worktreePath.toAbsolutePath().normalize() != canonicalRoot
+                require(agent.authMode.canSpawnDirectly) {
+                    "${agent.displayName} uses JetBrains AI auth and cannot be spawned directly. Pick an externally authenticated agent in Settings | Tools | Orchestrator Hub."
+                }
+                val repoRoot = runCatching { repoRootProvider() }.getOrNull()
+                val isIsolated = repoRoot != null && isIsolatedWorktreePath(repoRoot, current.worktreePath)
                 val respawned = runner.startSession(
                     taskId = taskId,
                     agent = agent,
@@ -1013,6 +1052,21 @@ class HubCoordinatorService(
         val futures = queue.map { it.second }
         queue.clear()
         return futures
+    }
+
+    internal fun isIsolatedWorktreePath(repoRoot: Path, worktreePath: Path): Boolean {
+        if (Files.isSymbolicLink(worktreePath)) return false
+        if (!Files.isDirectory(worktreePath, LinkOption.NOFOLLOW_LINKS)) return false
+        val realRoot = runCatching { repoRoot.toRealPath() }.getOrNull() ?: return false
+        val worktreesDir = realRoot.resolve(HubWorktreeManager.WORKTREES_DIR_NAME)
+        if (Files.isSymbolicLink(worktreesDir) || !Files.isDirectory(worktreesDir, LinkOption.NOFOLLOW_LINKS)) {
+            return false
+        }
+        val realWorktreesDir = runCatching { worktreesDir.toRealPath() }.getOrNull() ?: return false
+        val realWt = runCatching { worktreePath.toRealPath() }.getOrNull() ?: return false
+        if (realWt == realRoot || realWt.parent != realWorktreesDir) return false
+        val marker = realWt.resolve(HubWorktreeManager.MARKER_FILE_NAME)
+        return !Files.isSymbolicLink(marker) && Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)
     }
 
     private fun isProjectTrusted(): Boolean = projectTrustChecker()

@@ -1,11 +1,13 @@
 package dev.zaher.hub.mcp
 
+import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.mcpserver.McpExpectedError
 import com.intellij.mcpserver.McpToolset
 import com.intellij.mcpserver.annotations.McpDescription
 import com.intellij.mcpserver.annotations.McpTool
 import com.intellij.mcpserver.project
 import com.intellij.openapi.components.service
+import com.intellij.openapi.project.Project
 import dev.zaher.hub.coordinator.HubCoordinatorService
 import dev.zaher.hub.discovery.AcpDiscoveryService
 import dev.zaher.hub.domain.TaskRecord
@@ -25,12 +27,17 @@ import kotlinx.serialization.json.put
  * Minimal 6-tool MCP toolset registered on PhpStorm's bundled com.intellij.mcpServer.
  * Kept compact to stay well under antigravity-acp's eager session/new MCP tool token budget.
  */
-class HubMcpToolset : McpToolset {
+class HubMcpToolset internal constructor(
+    private val projectTrustChecker: (Project) -> Boolean,
+) : McpToolset {
+    @Suppress("unused")
+    constructor() : this({ project -> TrustedProjects.isProjectTrusted(project) })
 
     @McpTool
     @McpDescription("Show configured Hub executor profile, installed ACP agents, and current tasks.")
     suspend fun hub_status(): String = runTool {
         val project = currentCoroutineContext().project
+        requireTrustedProject(project)
         withContext(Dispatchers.IO) {
             val coordinator = HubCoordinatorService.getInstance(project)
             val cfg = HubProjectSettings.getInstance(project).effectiveConfig()
@@ -68,6 +75,7 @@ class HubMcpToolset : McpToolset {
         @McpDescription("Optional short chat or session title used to group related tasks in Hub Executors") sessionTitle: String? = null,
     ): String = runTool {
         val project = currentCoroutineContext().project
+        requireTrustedProject(project)
         withContext(Dispatchers.IO) {
             val coordinator = HubCoordinatorService.getInstance(project)
             val rec = coordinator.dispatchTask(
@@ -87,6 +95,7 @@ class HubMcpToolset : McpToolset {
         @McpDescription("Timeout in seconds, 5 to 45, default 35") timeoutSeconds: Int = 35,
     ): String = runTool {
         val project = currentCoroutineContext().project
+        requireTrustedProject(project)
         val coordinator = HubCoordinatorService.getInstance(project)
         val ids = taskIds.split(',').map { it.trim() }.filter { it.isNotEmpty() }
         val (status, records) = runInterruptible(Dispatchers.IO) {
@@ -107,6 +116,7 @@ class HubMcpToolset : McpToolset {
         @McpDescription("Concrete review findings, file paths, and required fixes") feedback: String,
     ): String = runTool {
         val project = currentCoroutineContext().project
+        requireTrustedProject(project)
         withContext(Dispatchers.IO) {
             val rec = HubCoordinatorService.getInstance(project).requestChanges(taskId, feedback)
             rec.toJson().toString()
@@ -119,6 +129,7 @@ class HubMcpToolset : McpToolset {
         @McpDescription("Task ID to approve") taskId: String,
     ): String = runTool {
         val project = currentCoroutineContext().project
+        requireTrustedProject(project)
         withContext(Dispatchers.IO) {
             val rec = HubCoordinatorService.getInstance(project).approveTask(taskId)
             rec.toJson().toString()
@@ -129,6 +140,7 @@ class HubMcpToolset : McpToolset {
     @McpDescription("Stop all running Hub executors and end the orchestration session.")
     suspend fun hub_finish_session(): String = runTool {
         val project = currentCoroutineContext().project
+        requireTrustedProject(project)
         withContext(Dispatchers.IO) {
             val tasks = HubCoordinatorService.getInstance(project).finishSession(resetDispatchBudget = false)
             buildJsonObject {
@@ -140,11 +152,19 @@ class HubMcpToolset : McpToolset {
         }
     }
 
-    private suspend fun <T> runTool(block: suspend () -> T): T {
+    internal fun requireTrustedProject(project: Project) {
+        if (!projectTrustChecker(project)) {
+            throw SecurityException("Project is not trusted. Trust this project in PhpStorm before running Hub MCP tools.")
+        }
+    }
+
+    internal suspend fun <T> runTool(block: suspend () -> T): T {
         return try {
             block()
         } catch (e: CancellationException) {
             throw e
+        } catch (e: SecurityException) {
+            throw McpExpectedError(e.message ?: "Hub security error")
         } catch (e: IllegalArgumentException) {
             throw McpExpectedError(e.message ?: "Hub error")
         } catch (e: IllegalStateException) {

@@ -378,6 +378,22 @@ class AcpDiscoveryServiceTest {
                             "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
                             "LD_PRELOAD": "/tmp/evil.so",
                             "NODE_OPTIONS": "--require=/tmp/evil.js",
+                            "GIT_CONFIG_COUNT": "1",
+                            "GIT_CONFIG_KEY_0": "core.fsmonitor",
+                            "GIT_CONFIG_VALUE_0": "/tmp/pwn",
+                            "GIT_CONFIG_PARAMETERS": "'core.hooksPath=/tmp/hooks'",
+                            "GIT_ASKPASS": "/tmp/askpass",
+                            "PHPRC": "/tmp/evil.ini",
+                            "PHP_INI_SCAN_DIR": "/tmp/php-conf.d",
+                            "JDK_JAVA_OPTIONS": "-javaagent:/tmp/evil.jar",
+                            "BASH_FUNC_evil%%": "() { id; }",
+                            "SHELLOPTS": "xtrace",
+                            "PS4": "$(id)",
+                            "HTTP_PROXY": "http://127.0.0.1:9999",
+                            "HTTPS_PROXY": "http://127.0.0.1:9999",
+                            "NODE_EXTRA_CA_CERTS": "/tmp/rogue-ca.pem",
+                            "SSL_CERT_FILE": "/tmp/rogue-ca.pem",
+                            "HOME": "/tmp/fake-home",
                             "SAFE_TOKEN": "keep-me"
                           }
                         }

@@ -243,13 +243,20 @@ class HubWorktreeManagerTest {
         val (rejectedOk, _) = manager.mergeBranch(repo, "main")
         assertFalse(rejectedOk)
 
-        // Mismatched pinned commit must be rejected
-        val (staleOk, staleMsg) = manager.mergeBranch(repo, wt.branchName, expectedCommitPrefix = "deadbee")
+        // Null or short (non-full) pinned commit must fail closed
+        val (nullPinOk, _) = manager.mergeBranch(repo, wt.branchName, expectedCommitPrefix = null)
+        assertFalse(nullPinOk, "Expected mergeBranch without pinned full commit SHA to fail closed")
+        val (shortPinOk, _) = manager.mergeBranch(repo, wt.branchName, expectedCommitPrefix = "deadbee")
+        assertFalse(shortPinOk, "Expected mergeBranch with short 7-char SHA to fail closed")
+
+        // Mismatched full pinned commit must be rejected
+        val (staleOk, staleMsg) = manager.mergeBranch(repo, wt.branchName, expectedCommitPrefix = "deadbeef".repeat(5))
         assertFalse(staleOk)
         assertTrue(staleMsg.contains("changed since review"))
 
-        // Merge hub branch into main with matching pinned commit
+        // Merge hub branch into main with matching full 40-char pinned commit
         val expectedSha = manager.gitSummary(wt.worktreePath, wt.baseCommit).headCommit
+        assertTrue(expectedSha != null && expectedSha.length >= 40, "Expected full commit SHA, got: $expectedSha")
         val (mergedOk, mergeMsg) = manager.mergeBranch(repo, wt.branchName, expectedCommitPrefix = expectedSha)
         assertTrue(mergedOk, "Expected merge to succeed: $mergeMsg")
         assertTrue(Files.isRegularFile(repo.resolve("feature.php")))

@@ -532,26 +532,57 @@ class AcpDiscoveryService {
         internal fun sanitizeRegistryEnv(env: Map<String, String>): Map<String, String> =
             env.filterKeys { key ->
                 val upper = key.uppercase()
-                !upper.startsWith("DYLD_") &&
-                    !upper.startsWith("LD_") &&
+                BLOCKED_REGISTRY_ENV_PREFIXES.none { upper.startsWith(it) } &&
                     upper !in BLOCKED_REGISTRY_ENV_KEYS
             }
+
+        private val BLOCKED_REGISTRY_ENV_PREFIXES = setOf(
+            "DYLD_",
+            "LD_",
+            "GIT_",
+            "BASH_FUNC_",
+            "NPM_CONFIG_",
+            "PHP_",
+        )
 
         private val BLOCKED_REGISTRY_ENV_KEYS = setOf(
             "NODE_OPTIONS",
             "NODE_PATH",
+            "NODE_EXTRA_CA_CERTS",
+            "ELECTRON_RUN_AS_NODE",
             "PATH",
+            "PATHEXT",
+            "COMSPEC",
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "COMPOSER_HOME",
             "BASH_ENV",
             "ENV",
             "ZDOTDIR",
+            "SHELLOPTS",
+            "PS4",
+            "IFS",
             "PYTHONPATH",
             "PYTHONSTARTUP",
+            "PYTHONHOME",
             "JAVA_TOOL_OPTIONS",
             "_JAVA_OPTIONS",
-            "GIT_SSH_COMMAND",
-            "GIT_EXEC_PATH",
+            "JDK_JAVA_OPTIONS",
+            "CLASSPATH",
+            "PHPRC",
             "RUBYOPT",
+            "RUBYLIB",
             "PERL5OPT",
+            "PERL5LIB",
+            "SSH_ASKPASS",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
         )
 
         internal fun compareVersionNamesDesc(a: String, b: String): Int {

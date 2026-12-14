@@ -22,6 +22,7 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.nio.charset.StandardCharsets
 import java.nio.file.Path
+import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -383,7 +384,8 @@ class AcpStdioClient(
             val chosen = runCatching {
                 onPermissionRequest(
                     AcpPermissionPrompt(
-                        requestId = (idEl as? JsonPrimitive)?.content ?: idEl.toString(),
+                        // Generate a plugin-owned approval token so duplicate agent JSON-RPC IDs cannot collide in UI approval checks.
+                        requestId = "perm-${UUID.randomUUID()}",
                         title = title,
                         kind = kind,
                         rawParams = params,

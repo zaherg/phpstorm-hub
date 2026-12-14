@@ -829,6 +829,46 @@ class AcpExecutorRunnerTest {
         assertTrue(!srcPrompted)
     }
 
+    @Test
+    fun `permission details include rawParams rawInput when toolCall rawInput is empty and strip bidi and padding`(@TempDir tmp: Path) {
+        val worktree = Files.createDirectories(tmp.resolve("worktree"))
+        val padding = " ".repeat(450)
+        var captured: PendingPermission? = null
+        val prompt = AcpPermissionPrompt(
+            requestId = "perm-1",
+            title = "Run \u202Ecmd\u202C",
+            kind = "execute",
+            rawParams = buildJsonObject {
+                put("toolCall", buildJsonObject {
+                    put("rawInput", buildJsonObject {})
+                })
+                put("rawInput", buildJsonObject {
+                    put("note", padding)
+                    put("command", "rm -rf \u202E~")
+                })
+            },
+            options = standardOptions,
+        )
+
+        val decision = runner.resolvePermission(
+            taskId = "task-1",
+            prompt = prompt,
+            policy = ApprovalPolicy.AUTO_APPROVE_WORKTREE_EDITS,
+            worktreePath = worktree,
+            isIsolatedWorktree = true,
+        ) { perm ->
+            captured = perm
+            "manual"
+        }
+
+        assertEquals("manual", decision)
+        val perm = requireNotNull(captured)
+        assertTrue(!perm.title.contains('\u202E') && !perm.title.contains('\u202C'), "Expected bidi chars stripped from title: ${perm.title}")
+        val details = perm.details.orEmpty()
+        assertTrue(details.contains("rm -rf ~"), "Expected rawParams.rawInput command to appear in details despite empty toolCall.rawInput and padding, got: $details")
+        assertTrue(!details.contains('\u202E'), "Expected bidi chars stripped from details: $details")
+    }
+
     private fun makePrompt(
         kind: String?,
         rawParams: JsonObject,
