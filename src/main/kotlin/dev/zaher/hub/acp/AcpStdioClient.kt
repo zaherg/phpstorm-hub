@@ -196,6 +196,8 @@ class AcpStdioClient(
         runCatching { writeJsonLine(msg) }
     }
 
+    fun isAlive(): Boolean = !closed.get() && !readerFinished.get() && process.isAlive
+
     fun stderrSnapshot(): String = synchronized(stderrBuffer) { stderrBuffer.toString() }
 
     private fun sendRequest(method: String, params: JsonObject, timeoutSeconds: Long): JsonObject {

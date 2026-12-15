@@ -1005,6 +1005,238 @@ class HubCoordinatorServiceTest {
         }
     }
 
+    @Test
+    fun `cleaning or cancelling failed tasks frees active slots so dispatch is not permanently locked out`(@TempDir tmp: Path) {
+        val repo = initSimpleRepo(tmp.resolve("failed-slot-repo"))
+        val failingScript = tmp.resolve("always-fail-acp.sh")
+        Files.writeString(
+            failingScript,
+            """
+            #!/bin/sh
+            while IFS= read -r line; do
+              id=${'$'}(printf '%s' "${'$'}line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+              case "${'$'}line" in
+                *'"method":"initialize"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/new"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fail-sess","configOptions":[]}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/prompt"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"boom"}}\n' "${'$'}id"
+                  ;;
+              esac
+            done
+            """.trimIndent() + "\n",
+        )
+        Files.setPosixFilePermissions(failingScript, PosixFilePermissions.fromString("rwxr-xr-x"))
+        val fakeAgent = createFakeAgent("acp.registry.fail", "Fail ACP", failingScript)
+
+        val coordinator = HubCoordinatorService(
+            project = null,
+            repoRootProvider = { repo },
+            configProvider = {
+                Triple(
+                    ExecutorProfile(agentId = fakeAgent.id, modelId = null, modeId = null, thoughtLevel = null, maxParallelExecutors = 3),
+                    WorktreeBootstrapConfig(enabled = true, pathsToClone = emptyList()),
+                    ApprovalPolicy.AUTO_APPROVE_WORKTREE_EDITS,
+                )
+            },
+            agentResolver = { fakeAgent },
+            worktreeManager = HubWorktreeManager(notifyVfs = false),
+        )
+
+        try {
+            val failedTasks = (1..8).map { i ->
+                coordinator.dispatchTask("Fail $i", "Trigger failure $i")
+            }
+            val (st, reps) = coordinator.awaitReports(failedTasks.map { it.taskId }, timeoutSeconds = 20)
+            assertEquals("done", st)
+            assertTrue(reps.all { it.state == TaskState.FAILED })
+
+            // 9th task hits MAX_ACTIVE_TASKS while all 8 failed worktrees remain uncleaned
+            assertThrows(IllegalStateException::class.java) {
+                coordinator.dispatchTask("Fail 9", "Should hit active limit")
+            }
+
+            // Cleaning a failed task's worktree preserves FAILED history while freeing an active slot
+            coordinator.cleanWorktree(failedTasks[0].taskId)
+            val cleanedTask = coordinator.getTask(failedTasks[0].taskId)
+            assertEquals(TaskState.FAILED, cleanedTask?.state)
+            assertEquals(true, cleanedTask?.worktreeCleaned)
+
+            val task9 = coordinator.dispatchTask("Fail 9", "Slot freed by cleanWorktree")
+            val (st9, rep9) = coordinator.awaitReports(listOf(task9.taskId), timeoutSeconds = 15)
+            assertEquals("done", st9)
+            assertEquals(TaskState.FAILED, rep9.single().state)
+
+            // Cancelling a failed task also frees an active slot
+            val cancelled = coordinator.cancelTask(failedTasks[1].taskId)
+            assertEquals(TaskState.CANCELLED, cancelled?.state)
+            val task10 = coordinator.dispatchTask("Fail 10", "Slot freed by cancelTask")
+            val (st10, _) = coordinator.awaitReports(listOf(task10.taskId), timeoutSeconds = 15)
+            assertEquals("done", st10)
+        } finally {
+            coordinator.dispose()
+        }
+    }
+
+    @Test
+    fun `requestChanges respawns a fresh ACP session when the idle agent process exited after turn 1`(@TempDir tmp: Path) {
+        val repo = initSimpleRepo(tmp.resolve("dead-session-repo"))
+        val spawnCountFile = tmp.resolve("spawn-count.txt")
+        val exitedFlagFile = tmp.resolve("turn1-exited.flag")
+        val oneShotScript = tmp.resolve("oneshot-acp.sh")
+        Files.writeString(
+            oneShotScript,
+            """
+            #!/bin/sh
+            count=0
+            if [ -f "$spawnCountFile" ]; then
+              count=${'$'}(cat "$spawnCountFile")
+            fi
+            count=${'$'}((count + 1))
+            printf '%s' "${'$'}count" > "$spawnCountFile"
+            while IFS= read -r line; do
+              id=${'$'}(printf '%s' "${'$'}line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+              case "${'$'}line" in
+                *'"method":"initialize"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/new"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"oneshot-%s","configOptions":[]}}\n' "${'$'}id" "${'$'}count"
+                  ;;
+                *'"method":"session/prompt"'*)
+                  printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"oneshot-%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Handled by spawn %s"}}}}\n' "${'$'}count" "${'$'}count"
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "${'$'}id"
+                  if [ "${'$'}count" -eq 1 ]; then
+                    touch "$exitedFlagFile"
+                    exit 0
+                  fi
+                  ;;
+              esac
+            done
+            """.trimIndent() + "\n",
+        )
+        Files.setPosixFilePermissions(oneShotScript, PosixFilePermissions.fromString("rwxr-xr-x"))
+        val fakeAgent = createFakeAgent("acp.registry.oneshot", "OneShot ACP", oneShotScript)
+
+        val coordinator = HubCoordinatorService(
+            project = null,
+            repoRootProvider = { repo },
+            configProvider = {
+                Triple(
+                    ExecutorProfile(agentId = fakeAgent.id, modelId = null, modeId = null, thoughtLevel = null, maxParallelExecutors = 2),
+                    WorktreeBootstrapConfig(enabled = true, pathsToClone = emptyList()),
+                    ApprovalPolicy.AUTO_APPROVE_WORKTREE_EDITS,
+                )
+            },
+            agentResolver = { fakeAgent },
+            worktreeManager = HubWorktreeManager(notifyVfs = false),
+        )
+
+        try {
+            val task = coordinator.dispatchTask("One-shot idle exit", "Initial turn")
+            val (st1, rep1) = coordinator.awaitReports(listOf(task.taskId), timeoutSeconds = 15)
+            assertEquals("done", st1)
+            assertEquals(TaskState.COMPLETED, rep1.single().state)
+            assertEquals("oneshot-1", rep1.single().acpSessionId)
+
+            // Wait until the first agent process has exited on its own
+            assertTrue(waitUntil(5_000) { Files.exists(exitedFlagFile) })
+            Thread.sleep(150)
+
+            // requestChanges must detect the dead session and respawn cleanly instead of failing
+            coordinator.requestChanges(task.taskId, "Apply revision after idle exit")
+            val (st2, rep2) = coordinator.awaitReports(listOf(task.taskId), timeoutSeconds = 15)
+            assertEquals("done", st2)
+            assertEquals(TaskState.COMPLETED, rep2.single().state)
+            assertEquals(2, rep2.single().revision)
+            assertEquals("oneshot-2", rep2.single().acpSessionId)
+            assertEquals("Handled by spawn 2", rep2.single().summary)
+            assertEquals("2", Files.readString(spawnCountFile).trim())
+        } finally {
+            coordinator.dispose()
+        }
+    }
+
+    @Test
+    fun `finishTurn preserves prior changed files and dirty flag when git status fails`(@TempDir tmp: Path) {
+        val repo = initSimpleRepo(tmp.resolve("git-fail-preserve-repo"))
+        val mockScript = tmp.resolve("dirty-then-noop-acp.sh")
+        Files.writeString(
+            mockScript,
+            """
+            #!/bin/sh
+            turn=0
+            while IFS= read -r line; do
+              id=${'$'}(printf '%s' "${'$'}line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+              case "${'$'}line" in
+                *'"method":"initialize"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/new"'*)
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"dirty-sess","configOptions":[]}}\n' "${'$'}id"
+                  ;;
+                *'"method":"session/prompt"'*)
+                  turn=${'$'}((turn + 1))
+                  if [ "${'$'}turn" -eq 1 ]; then
+                    printf 'uncommitted change\n' > dirty.txt
+                  fi
+                  printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dirty-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Turn %s done"}}}}\n' "${'$'}turn"
+                  printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "${'$'}id"
+                  ;;
+              esac
+            done
+            """.trimIndent() + "\n",
+        )
+        Files.setPosixFilePermissions(mockScript, PosixFilePermissions.fromString("rwxr-xr-x"))
+        val fakeAgent = createFakeAgent("acp.registry.dirty", "Dirty ACP", mockScript)
+
+        val coordinator = HubCoordinatorService(
+            project = null,
+            repoRootProvider = { repo },
+            configProvider = {
+                Triple(
+                    ExecutorProfile(agentId = fakeAgent.id, modelId = null, modeId = null, thoughtLevel = null, maxParallelExecutors = 2),
+                    WorktreeBootstrapConfig(enabled = true, pathsToClone = emptyList()),
+                    ApprovalPolicy.AUTO_APPROVE_WORKTREE_EDITS,
+                )
+            },
+            agentResolver = { fakeAgent },
+            worktreeManager = HubWorktreeManager(notifyVfs = false),
+        )
+
+        try {
+            val task = coordinator.dispatchTask("Dirty preservation", "Create dirty file")
+            val (st1, rep1) = coordinator.awaitReports(listOf(task.taskId), timeoutSeconds = 15)
+            assertEquals("done", st1)
+            val after1 = rep1.single()
+            assertEquals(TaskState.COMPLETED, after1.state)
+            assertTrue("dirty.txt" in after1.filesChanged)
+            assertTrue(after1.hasUncommittedChanges)
+
+            // Corrupt the worktree's .git pointer so git status fails during revision 2
+            Files.writeString(after1.worktreePath.resolve(".git"), "gitdir: /nonexistent/corrupt/gitdir\n")
+
+            coordinator.requestChanges(task.taskId, "Second turn while git status fails")
+            val (st2, rep2) = coordinator.awaitReports(listOf(task.taskId), timeoutSeconds = 15)
+            assertEquals("done", st2)
+            val after2 = rep2.single()
+            assertEquals(TaskState.COMPLETED, after2.state)
+            assertTrue("dirty.txt" in after2.filesChanged, "Expected prior filesChanged preserved on gitSummary failure")
+            assertTrue(after2.changedFiles.any { it.path == "dirty.txt" }, "Expected prior changedFiles preserved on gitSummary failure")
+            assertTrue(after2.hasUncommittedChanges, "Expected prior hasUncommittedChanges=true preserved on gitSummary failure")
+
+            // mergeTaskBranch must also fail closed when worktree git status cannot be verified
+            val (merged, msg) = coordinator.mergeTaskBranch(task.taskId)
+            assertFalse(merged)
+            assertTrue(msg.contains("Could not verify worktree status"), "Unexpected merge error: $msg")
+        } finally {
+            coordinator.dispose()
+        }
+    }
+
     private fun initSimpleRepo(repo: Path): Path {
         Files.createDirectories(repo)
         runGit(repo, "init", "-b", "main")

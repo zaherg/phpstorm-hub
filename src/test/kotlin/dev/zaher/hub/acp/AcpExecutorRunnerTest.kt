@@ -827,6 +827,58 @@ class AcpExecutorRunnerTest {
         }
         assertEquals("allow-once-id", srcDecision)
         assertTrue(!srcPrompted)
+
+        // Deleting or moving a directory containing a protected entry must also prompt
+        for (mutatingKind in listOf("delete", "move")) {
+            var dirPrompted = false
+            val decision = runner.resolvePermission(
+                taskId = "task-1",
+                prompt = makePrompt(
+                    kind = mutatingKind,
+                    rawParams = buildJsonObject {
+                        put("toolCall", buildJsonObject {
+                            put("rawInput", buildJsonObject {
+                                put("path", "services/api")
+                                if (mutatingKind == "delete") put("recursive", true)
+                                if (mutatingKind == "move") put("to", "services/api-renamed")
+                            })
+                        })
+                    },
+                ),
+                policy = ApprovalPolicy.AUTO_APPROVE_WORKTREE_EDITS,
+                worktreePath = worktree,
+                isIsolatedWorktree = true,
+            ) {
+                dirPrompted = true
+                "prompted"
+            }
+            assertEquals("prompted", decision, "Expected manual prompt for $mutatingKind on directory with .env.local")
+            assertTrue(dirPrompted)
+        }
+
+        // Editing a normal source file inside services/api still auto-approves
+        var handlerPrompted = false
+        val handlerDecision = runner.resolvePermission(
+            taskId = "task-1",
+            prompt = makePrompt(
+                kind = "edit",
+                rawParams = buildJsonObject {
+                    put("toolCall", buildJsonObject {
+                        put("rawInput", buildJsonObject {
+                            put("path", "services/api/Handler.php")
+                        })
+                    })
+                },
+            ),
+            policy = ApprovalPolicy.AUTO_APPROVE_WORKTREE_EDITS,
+            worktreePath = worktree,
+            isIsolatedWorktree = true,
+        ) {
+            handlerPrompted = true
+            "prompted"
+        }
+        assertEquals("allow-once-id", handlerDecision)
+        assertTrue(!handlerPrompted)
     }
 
     @Test

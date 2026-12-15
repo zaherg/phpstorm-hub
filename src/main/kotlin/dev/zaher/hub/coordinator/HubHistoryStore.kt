@@ -1,6 +1,7 @@
 package dev.zaher.hub.coordinator
 
 import com.intellij.openapi.application.PathManager
+import com.intellij.openapi.diagnostic.logger
 import dev.zaher.hub.domain.ChangedFile
 import dev.zaher.hub.domain.TaskRecord
 import dev.zaher.hub.domain.TaskState
@@ -31,6 +32,7 @@ import java.security.MessageDigest
  * (under IntelliJ's system path) so history survives PhpStorm restarts without polluting repos.
  */
 class HubHistoryStore(private val rootDir: Path) {
+    private val log = logger<HubHistoryStore>()
     private val json = Json { ignoreUnknownKeys = true }
     private val tasksLock = Any()
     private val logLock = Any()
@@ -63,7 +65,7 @@ class HubHistoryStore(private val rootDir: Path) {
             })
         }.toString()
 
-        writeAtomic(tasksFile, payload)
+        if (!writeAtomic(tasksFile, payload)) return@synchronized
         val keptIds = kept.mapTo(HashSet()) { it.taskId }
         val prevIds = lastPersistedIds
         lastPersistedIds = keptIds
@@ -109,7 +111,7 @@ class HubHistoryStore(private val rootDir: Path) {
         }
     }
 
-    private fun writeAtomic(target: Path, content: String) {
+    private fun writeAtomic(target: Path, content: String): Boolean =
         runCatching {
             Files.createDirectories(target.parent)
             restrictPermissions(target.parent, OWNER_DIR_PERMS)
@@ -127,8 +129,9 @@ class HubHistoryStore(private val rootDir: Path) {
                 runCatching { Files.deleteIfExists(tmp) }
                 throw t
             }
-        }
-    }
+        }.onFailure { err ->
+            log.warn("Failed to write Hub history file at $target", err)
+        }.isSuccess
 
     private fun restrictPermissions(path: Path, perms: String) {
         runCatching {

@@ -272,9 +272,8 @@ class HubCoordinatorService(
 
         stateLock.withLock {
             checkNotDisposed()
-            val activeCount = tasks.values.count { !it.state.isTerminal && it.taskId !in restoredTaskIds }
-            check(activeCount < MAX_ACTIVE_TASKS) {
-                "Active task limit ($MAX_ACTIVE_TASKS) reached. Approve or cancel existing tasks before dispatching more."
+            check(countActiveTasksLocked() < MAX_ACTIVE_TASKS) {
+                "Active task limit ($MAX_ACTIVE_TASKS) reached. Approve, cancel, or clean worktrees for existing tasks before dispatching more."
             }
             check(sessionDispatchCount < MAX_DISPATCHES_PER_SESSION) {
                 "Session dispatch limit ($MAX_DISPATCHES_PER_SESSION) reached. Ask the user to click Stop All in Hub Executors to reset the batch limit."
@@ -337,9 +336,8 @@ class HubCoordinatorService(
                 "Worktree for task $taskId has been cleaned or no longer exists."
             }
             if (existing.taskId in restoredTaskIds) {
-                val activeCount = tasks.values.count { !it.state.isTerminal && it.taskId !in restoredTaskIds }
-                check(activeCount < MAX_ACTIVE_TASKS) {
-                    "Active task limit ($MAX_ACTIVE_TASKS) reached. Approve or cancel existing tasks before reviving more."
+                check(countActiveTasksLocked() < MAX_ACTIVE_TASKS) {
+                    "Active task limit ($MAX_ACTIVE_TASKS) reached. Approve, cancel, or clean worktrees for existing tasks before reviving more."
                 }
             }
             check(sessionDispatchCount < MAX_DISPATCHES_PER_SESSION) {
@@ -791,10 +789,10 @@ class HubCoordinatorService(
     ) {
         if (!acquireWorkerSlot(taskId)) return
         try {
-            val (current, existingSession) = stateLock.withLock {
+            val (current, existingSession, deadSessionToClose) = stateLock.withLock {
                 val rec = tasks[taskId]
                 if (rec == null || rec.state == TaskState.CANCELLED || disposed.get()) {
-                    null to null
+                    Triple(null, null, null)
                 } else {
                     val running = rec.copy(
                         state = TaskState.RUNNING,
@@ -802,10 +800,17 @@ class HubCoordinatorService(
                     )
                     tasks[taskId] = running
                     stateChanged.signalAll()
-                    running to sessions[taskId]
+                    val candidate = sessions[taskId]
+                    if (candidate != null && !candidate.isAlive()) {
+                        sessions.remove(taskId, candidate)
+                        Triple(running, null, candidate)
+                    } else {
+                        Triple(running, candidate, null)
+                    }
                 }
             }
             if (current == null) return
+            deadSessionToClose?.let { runCatching { it.close() } }
             notifyTasksChanged()
 
             val session = existingSession ?: run {
@@ -884,9 +889,9 @@ class HubCoordinatorService(
                 tasks[taskId] = current.copy(
                     state = TaskState.COMPLETED,
                     lastCommitHash = git?.headCommit ?: current.lastCommitHash,
-                    filesChanged = git?.changedFiles.orEmpty(),
-                    changedFiles = git?.detailedFiles.orEmpty(),
-                    hasUncommittedChanges = git?.hasUncommittedChanges ?: false,
+                    filesChanged = git?.changedFiles ?: current.filesChanged,
+                    changedFiles = git?.detailedFiles ?: current.changedFiles,
+                    hasUncommittedChanges = git?.hasUncommittedChanges ?: current.hasUncommittedChanges,
                     summary = assistantText.ifBlank { "Executor finished turn." }.take(MAX_IN_MEMORY_SUMMARY_CHARS),
                     pendingPermission = null,
                     updatedAtMs = System.currentTimeMillis(),
@@ -1114,6 +1119,9 @@ class HubCoordinatorService(
             stateChanged.signalAll()
         }
     }
+
+    private fun countActiveTasksLocked(): Int =
+        tasks.values.count { !it.state.isTerminal && !it.worktreeCleaned && it.taskId !in restoredTaskIds }
 
     private fun isCancelledLocked(taskId: String): Boolean {
         val rec = tasks[taskId] ?: return true

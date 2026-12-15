@@ -601,9 +601,7 @@ class HubExecutorsPanel(private val project: Project) : JPanel(BorderLayout()), 
         mergeBranchButton.isEnabled = task != null && !task.worktreeCleaned &&
             (task.state == TaskState.COMPLETED || task.state == TaskState.APPROVED) &&
             task.branchName.startsWith("hub/")
-        cancelTaskButton.isEnabled = task != null && (
-            task.state == TaskState.RUNNING || task.state == TaskState.QUEUED || task.state == TaskState.WAITING_INPUT
-            )
+        cancelTaskButton.isEnabled = task != null && !task.state.isTerminal
         cleanWorktreeButton.isEnabled = task != null && !task.worktreeCleaned
 
         if (task != null) {
@@ -782,7 +780,7 @@ class HubExecutorsPanel(private val project: Project) : JPanel(BorderLayout()), 
         private const val MAX_LOG_FLUSH_CHARS = 32_768
         private const val LOG_FLUSH_DELAY_MS = 32
         private const val SEARCH_DEBOUNCE_MS = 150
-        private const val EMPTY_LOG_TEXT = "No active Hub tasks. Start \$orch <goal> in PhpStorm AI Chat."
+        private const val EMPTY_LOG_TEXT = "No active Hub tasks. Start \$phub <goal> in PhpStorm AI Chat."
     }
 }
 

@@ -27,6 +27,8 @@ class AcpExecutorSession(
     private val client: AcpStdioClient,
     val sessionId: String,
 ) : Closeable {
+    fun isAlive(): Boolean = client.isAlive()
+
     fun sendPrompt(text: String): AcpPromptResult = client.prompt(sessionId, text)
 
     fun cancel() {
@@ -487,8 +489,8 @@ class AcpExecutorRunner {
             }
         }
 
-        if (kind in DIRECTORY_READ_KINDS && Files.isDirectory(resolved, LinkOption.NOFOLLOW_LINKS)) {
-            if (directoryContainsProtectedEntry(resolved)) return null
+        if (Files.isDirectory(resolved, LinkOption.NOFOLLOW_LINKS) && directoryContainsProtectedEntry(resolved)) {
+            return null
         }
         return resolved
     }
@@ -628,7 +630,6 @@ class AcpExecutorRunner {
         private val WINDOWS_DRIVE_PREFIX = Regex("^[A-Za-z]:")
         private val SAFE_WORKTREE_KINDS = setOf("read", "edit", "write", "delete", "move", "search", "think")
         private val PATH_REQUIRED_KINDS = setOf("read", "edit", "write", "delete", "move", "search")
-        private val DIRECTORY_READ_KINDS = setOf("read", "search")
         private val GLOB_ALLOWED_KINDS = setOf("search")
         private val PROTECTED_PATH_SEGMENTS = setOf(
             ".git",

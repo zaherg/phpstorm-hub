@@ -446,6 +446,63 @@ class HubWorktreeManagerTest {
         assertTrue("index.php" in summary.changedFiles, "Expected tracked edit index.php to be prioritized over untracked noise")
     }
 
+    @Test
+    fun `createWorktree skips repo post-checkout hook while mergeBranch keeps repo post-merge hook`(@TempDir tmp: Path) {
+        val repo = initGitRepo(tmp.resolve("hooks-repo"))
+        val hooksDir = repo.resolve(".git/hooks")
+        Files.createDirectories(hooksDir)
+
+        val checkoutMarker = tmp.resolve("post-checkout-ran")
+        val postCheckout = hooksDir.resolve("post-checkout")
+        Files.writeString(
+            postCheckout,
+            """
+            #!/bin/sh
+            touch "$checkoutMarker"
+            exit 1
+            """.trimIndent() + "\n",
+        )
+        postCheckout.toFile().setExecutable(true)
+
+        val mergeMarker = tmp.resolve("post-merge-ran")
+        val postMerge = hooksDir.resolve("post-merge")
+        Files.writeString(
+            postMerge,
+            """
+            #!/bin/sh
+            touch "$mergeMarker"
+            """.trimIndent() + "\n",
+        )
+        postMerge.toFile().setExecutable(true)
+
+        val wt = manager.createWorktree(
+            repoRoot = repo,
+            taskId = "task-hooks",
+            bootstrap = WorktreeBootstrapConfig(enabled = true, pathsToClone = emptyList()),
+        )
+        assertFalse(Files.exists(checkoutMarker), "createWorktree must not execute repo post-checkout hook")
+
+        Files.writeString(wt.worktreePath.resolve("feature.php"), "<?php // feature\n")
+        runGit(wt.worktreePath, "add", "feature.php")
+        runGit(wt.worktreePath, "commit", "-m", "add feature")
+        val tipSha = manager.gitSummary(wt.worktreePath, wt.baseCommit).headCommit
+
+        val (merged, msg) = manager.mergeBranch(repo, wt.branchName, expectedCommitPrefix = tipSha)
+        assertTrue(merged, "Expected mergeBranch to succeed, got: $msg")
+        assertTrue(Files.exists(mergeMarker), "mergeBranch should keep running repo post-merge hook")
+    }
+
+    @Test
+    fun `gitSummary throws when git status fails instead of reporting a clean worktree`(@TempDir tmp: Path) {
+        val brokenDir = tmp.resolve("broken-git")
+        Files.createDirectories(brokenDir)
+        Files.writeString(brokenDir.resolve(".git"), "gitdir: /nonexistent/corrupt/gitdir\n")
+
+        assertThrows(IllegalStateException::class.java) {
+            manager.gitSummary(brokenDir, "HEAD")
+        }
+    }
+
     private fun runGit(cwd: Path, vararg args: String) {
         runGitOutput(cwd, *args)
     }

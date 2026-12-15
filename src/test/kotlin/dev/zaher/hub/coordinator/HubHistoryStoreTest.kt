@@ -311,6 +311,31 @@ class HubHistoryStoreTest {
         assertEquals(oldTime, Files.getLastModifiedTime(untouchedLogPath))
     }
 
+    @Test
+    fun `failed tasks json write does not prune logs referenced by previous snapshot`(@TempDir tmp: Path) {
+        val historyDir = tmp.resolve("failed-write-history")
+        val store = HubHistoryStore(historyDir)
+        val t1 = sampleTask("t-keep", tmp, createdAt = 100L)
+        store.saveTasks(listOf(t1))
+        store.saveLog(t1.taskId, "important log output")
+        assertTrue(Files.isRegularFile(historyDir.resolve("logs/t-keep.log")))
+
+        // Replace tasks.json with a non-empty directory so atomic replacement fails reliably across platforms
+        val tasksFile = historyDir.resolve("tasks.json")
+        Files.delete(tasksFile)
+        Files.createDirectories(tasksFile)
+        Files.writeString(tasksFile.resolve("blocker"), "occupied")
+
+        val t2 = sampleTask("t-new", tmp, createdAt = 200L)
+        store.saveTasks(listOf(t2))
+
+        assertTrue(
+            Files.isRegularFile(historyDir.resolve("logs/t-keep.log")),
+            "Expected t-keep.log not to be pruned after tasks.json write failed",
+        )
+        assertEquals("important log output", store.loadLog(t1.taskId))
+    }
+
     private fun sampleTask(
         taskId: String,
         tmp: Path,

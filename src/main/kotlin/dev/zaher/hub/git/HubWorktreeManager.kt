@@ -124,6 +124,8 @@ class HubWorktreeManager(
             val addRes = execProcess(
                 command = listOf(
                     "git", "-C", canonicalRoot.toString(),
+                    "-c", "core.fsmonitor=false",
+                    "-c", "core.hooksPath=/dev/null",
                     "worktree", "add", "-B", branchName, "--", worktreePath.toString(), "HEAD",
                 ),
                 cwd = canonicalRoot,
@@ -165,7 +167,7 @@ class HubWorktreeManager(
         val executor = ioExecutor()
 
         val statusFuture = CompletableFuture.supplyAsync({
-            runGit(canonicalWt, listOf("-c", "core.quotepath=false", "status", "--porcelain", "-uall"))
+            runGitResult(canonicalWt, listOf("-c", "core.quotepath=false", "status", "--porcelain", "-uall"))
         }, executor)
 
         val diffFuture = if (baseRef.isNotBlank() && baseRef != "HEAD") {
@@ -187,13 +189,20 @@ class HubWorktreeManager(
             }, executor)
         }
 
+        val statusRes = statusFuture.join()
+        if (statusRes.exitCode != 0) {
+            throw IllegalStateException(
+                "git status failed in $canonicalWt: ${statusRes.stderr.ifBlank { statusRes.stdout }}",
+            )
+        }
+
         val byPath = LinkedHashMap<String, ChangedFile>()
 
         parseDiffNameStatus(diffFuture.join()).forEach { file ->
             byPath[file.path] = file
         }
 
-        val statusFiles = parseStatusPorcelain(statusFuture.join())
+        val statusFiles = parseStatusPorcelain(statusRes.stdout.trimEnd('\r', '\n'))
         val hasUncommitted = statusFiles.isNotEmpty()
         statusFiles.forEach { file ->
             val existing = byPath[file.path]
@@ -865,13 +874,17 @@ class HubWorktreeManager(
     }
 
     private fun runGit(cwd: Path, args: List<String>): String? {
+        val res = runGitResult(cwd, args)
+        return if (res.exitCode == 0) res.stdout.trimEnd('\r', '\n').ifEmpty { null } else null
+    }
+
+    private fun runGitResult(cwd: Path, args: List<String>): ProcessResult {
         val cmd = listOf(
             "git", "-C", cwd.toString(),
             "-c", "core.fsmonitor=false",
             "-c", "core.hooksPath=/dev/null",
         ) + args
-        val res = execProcess(cmd, cwd, timeoutSeconds = 20)
-        return if (res.exitCode == 0) res.stdout.trimEnd('\r', '\n').ifEmpty { null } else null
+        return execProcess(cmd, cwd, timeoutSeconds = 20)
     }
 
     private fun refreshVfs() {
