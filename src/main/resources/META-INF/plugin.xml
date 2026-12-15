@@ -34,6 +34,14 @@
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.1.6</h3>
+        <ul>
+            <li>Fixed a session lockout where 8 failed tasks could block new dispatches by excluding cleaned worktrees from the active-task count and enabling <b>Cancel</b> for all non-terminal tasks in <b>Hub Executors</b>.</li>
+            <li>Added ACP session liveness checks before reusing idle sessions on revision turns so exited executor processes respawn automatically instead of failing.</li>
+            <li>Made worktree git status collection fail closed on non-zero <code>git status</code> exit codes, preserved prior changed files and uncommitted-change flags on transient status failures, and prevented failed history writes from pruning referenced log files.</li>
+            <li>Extended protected-directory auto-approval checks to all directory operations including delete and move, disabled repository <code>post-checkout</code> hooks and fsmonitor during <code>git worktree add</code> while keeping merge hooks enabled, and updated the empty log prompt to <code>$phub</code>.</li>
+        </ul>
+
         <h3>0.1.5</h3>
         <ul>
             <li>Hardened worktree auto-approval with per-action input allowlists, glob containment checks, protected-directory checks, real-path worktree isolation, full-SHA merge pinning, expanded registry environment sanitization, and MCP trust and payload limits.</li>
