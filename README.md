@@ -1,5 +1,9 @@
 # PhpStorm Hub
 
+> [!IMPORTANT]
+> This repository is archived and no longer maintained.
+> Use JetBrains Air local worktrees with `.air/worktree.json` or `.worktreeinclude` and Google Antigravity `Orchestrator (Neon)`, `Orchestrator (Carbon)`, or `/swarm` instead.
+
 PhpStorm Hub runs one orchestrator session in PhpStorm's native AI Chat. It delegates scoped coding tasks to background ACP executors in isolated Git worktrees.
 
 > [!WARNING]
